@@ -81,10 +81,14 @@ pub fn generate_keypair(output_prefix: &Path) -> Result<(PathBuf, PathBuf), Core
     let (privkey, pubkey) = generate_mla_keypair().map_err(mla_err)?;
 
     let mut pub_file = File::create(&pub_path)?;
-    pubkey.serialize_public_key(&mut pub_file).map_err(mla_err)?;
+    pubkey
+        .serialize_public_key(&mut pub_file)
+        .map_err(mla_err)?;
 
     let mut priv_file = create_private_file(&priv_path)?;
-    privkey.serialize_private_key(&mut priv_file).map_err(mla_err)?;
+    privkey
+        .serialize_private_key(&mut priv_file)
+        .map_err(mla_err)?;
 
     Ok((pub_path, priv_path))
 }
@@ -107,7 +111,9 @@ fn create_private_file(path: &Path) -> Result<File, CoreError> {
     }
 }
 
-fn load_encryption_public_keys(paths: &[PathBuf]) -> Result<Vec<MLAEncryptionPublicKey>, CoreError> {
+fn load_encryption_public_keys(
+    paths: &[PathBuf],
+) -> Result<Vec<MLAEncryptionPublicKey>, CoreError> {
     let mut out = Vec::new();
     for p in paths {
         let mut f = File::open(p)?;
@@ -229,7 +235,9 @@ pub fn extract(
         if !selected.is_empty() && !selected.contains(&id) {
             continue;
         }
-        let rel = name.to_pathbuf().map_err(|_| CoreError::UnsafeEntryName(id.clone()))?;
+        let rel = name
+            .to_pathbuf()
+            .map_err(|_| CoreError::UnsafeEntryName(id.clone()))?;
         let dest = safe_join(&canonical_out, &rel)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -411,7 +419,10 @@ mod tests {
         assert_eq!(names.len(), 1);
 
         let outdir = d.join("out");
-        assert_eq!(extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap(), 1);
+        assert_eq!(
+            extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap(),
+            1
+        );
         assert_eq!(fs::read(outdir.join("data.bin")).unwrap(), vec![7u8; 4096]);
     }
 }

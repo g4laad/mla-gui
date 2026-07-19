@@ -157,15 +157,320 @@ impl eframe::App for MlaGuiApp {
     }
 }
 
-// Tab bodies (filled in Steps 5–7).
+// Tab bodies.
 impl MlaGuiApp {
-    fn open_tab(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        ui.label("Open / Extract — coming in Step 6");
+    fn keygen_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Generate a key pair");
+        ui.label("Creates <prefix>.mlapub (share this) and <prefix>.mlapriv (keep secret).");
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("Choose output prefix…").clicked()
+                && let Some(path) = rfd::FileDialog::new().set_file_name("mykey").save_file()
+            {
+                self.keygen_prefix = Some(path);
+            }
+            if let Some(p) = &self.keygen_prefix {
+                ui.monospace(p.display().to_string());
+            }
+        });
+
+        ui.add_space(8.0);
+        let can_gen = self.keygen_prefix.is_some();
+        if ui
+            .add_enabled(can_gen, egui::Button::new("Generate key pair"))
+            .clicked()
+        {
+            let prefix = self.keygen_prefix.clone().unwrap();
+            self.spawn_job(ctx, move || {
+                JobResult::Keygen(ops::generate_keypair(&prefix).map_err(|e| e.to_string()))
+            });
+        }
     }
-    fn create_tab(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        ui.label("Create — coming in Step 7");
+
+    fn open_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Open and extract an archive");
+
+        // Archive selection + auto info read.
+        ui.horizontal(|ui| {
+            if ui.button("Choose .mla archive…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MLA archive", &["mla"])
+                    .pick_file()
+            {
+                self.archive_path = Some(path.clone());
+                self.archive_info = None;
+                self.entries.clear();
+                self.selected.clear();
+                self.spawn_job(ctx, move || {
+                    JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
+                });
+            }
+            if let Some(p) = &self.archive_path {
+                ui.monospace(p.display().to_string());
+            }
+        });
+
+        if let Some(info) = self.archive_info {
+            ui.label(format!(
+                "Encryption: {} · Signature: {}",
+                if info.encryption { "yes" } else { "no" },
+                if info.signature { "yes" } else { "no" },
+            ));
+            if info.encryption && self.decryption_key.is_none() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "This archive is encrypted — select a decryption private key.",
+                );
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        // Optional keys.
+        key_picker(ui, "Decryption key (.mlapriv)", &mut self.decryption_key);
+        key_picker(
+            ui,
+            "Signature verification key (.mlapub)",
+            &mut self.verification_key,
+        );
+        ui.small(
+            "Leave the verification key empty to skip signature verification. \
+             Leave the decryption key empty for unencrypted archives.",
+        );
+
+        ui.add_space(6.0);
+        let can_list = self.archive_path.is_some();
+        if ui
+            .add_enabled(can_list, egui::Button::new("List entries"))
+            .clicked()
+        {
+            let archive = self.archive_path.clone().unwrap();
+            let dec: Vec<PathBuf> = self.decryption_key.clone().into_iter().collect();
+            let ver: Vec<PathBuf> = self.verification_key.clone().into_iter().collect();
+            self.spawn_job(ctx, move || {
+                JobResult::List(ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()))
+            });
+        }
+
+        // Entry list with selection.
+        if !self.entries.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    self.selected = self.entries.iter().cloned().collect();
+                }
+                if ui.button("Select none").clicked() {
+                    self.selected.clear();
+                }
+                ui.label(format!("{} selected", self.selected.len()));
+            });
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for name in &self.entries {
+                        let mut checked = self.selected.contains(name);
+                        if ui.checkbox(&mut checked, name).changed() {
+                            if checked {
+                                self.selected.insert(name.clone());
+                            } else {
+                                self.selected.remove(name);
+                            }
+                        }
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Choose output folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.extract_dir = Some(dir);
+                }
+                if let Some(d) = &self.extract_dir {
+                    ui.monospace(d.display().to_string());
+                }
+            });
+
+            let can_extract = self.extract_dir.is_some();
+            let label = if self.selected.is_empty() {
+                "Extract all"
+            } else {
+                "Extract selected"
+            };
+            if ui
+                .add_enabled(can_extract, egui::Button::new(label))
+                .clicked()
+            {
+                let archive = self.archive_path.clone().unwrap();
+                let dec: Vec<PathBuf> = self.decryption_key.clone().into_iter().collect();
+                let ver: Vec<PathBuf> = self.verification_key.clone().into_iter().collect();
+                let sel = self.selected.clone();
+                let out = self.extract_dir.clone().unwrap();
+                self.spawn_job(ctx, move || {
+                    JobResult::Extract(
+                        ops::extract(&archive, &dec, &ver, &sel, &out).map_err(|e| e.to_string()),
+                    )
+                });
+            }
+        }
     }
-    fn keygen_tab(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
-        ui.label("Keygen — coming in Step 5");
+
+    fn create_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Create an archive");
+
+        // Inputs.
+        ui.horizontal(|ui| {
+            if ui.button("Add files…").clicked()
+                && let Some(paths) = rfd::FileDialog::new().pick_files()
+            {
+                for path in paths {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "entry".to_owned());
+                    self.create_inputs.push((path, name));
+                }
+            }
+            if ui.button("Clear").clicked() {
+                self.create_inputs.clear();
+            }
+            ui.label(format!("{} file(s)", self.create_inputs.len()));
+        });
+
+        if !self.create_inputs.is_empty() {
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    let mut remove: Option<usize> = None;
+                    for (i, (path, name)) in self.create_inputs.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("✖").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.monospace(path.display().to_string());
+                            ui.label("→");
+                            ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
+                        });
+                    }
+                    if let Some(i) = remove {
+                        self.create_inputs.remove(i);
+                    }
+                });
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        // Encryption / signature keys.
+        multi_key_picker(
+            ui,
+            "Encryption keys (.mlapub)",
+            &["mlapub"],
+            &mut self.create_enc_keys,
+        );
+        if self.create_enc_keys.is_empty() {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "No encryption key — archive will NOT be encrypted.",
+            );
+        }
+        multi_key_picker(
+            ui,
+            "Signing keys (.mlapriv)",
+            &["mlapriv"],
+            &mut self.create_sign_keys,
+        );
+        if self.create_sign_keys.is_empty() {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "No signing key — archive will NOT be signed (author not authenticated).",
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.create_compress, "Compress");
+        if self.create_compress {
+            ui.add(egui::Slider::new(&mut self.create_level, 0..=11).text("compression level"));
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Output archive…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MLA archive", &["mla"])
+                    .set_file_name("archive.mla")
+                    .save_file()
+            {
+                self.create_output = Some(path);
+            }
+            if let Some(p) = &self.create_output {
+                ui.monospace(p.display().to_string());
+            }
+        });
+
+        ui.add_space(6.0);
+        let can_create = !self.create_inputs.is_empty() && self.create_output.is_some();
+        if ui
+            .add_enabled(can_create, egui::Button::new("Create archive"))
+            .clicked()
+        {
+            let opts = CreateOptions {
+                output: self.create_output.clone().unwrap(),
+                inputs: self.create_inputs.clone(),
+                encryption_keys: self.create_enc_keys.clone(),
+                signing_keys: self.create_sign_keys.clone(),
+                compression_level: if self.create_compress {
+                    Some(self.create_level)
+                } else {
+                    None
+                },
+            };
+            self.spawn_job(ctx, move || {
+                JobResult::Create(ops::create(&opts).map_err(|e| e.to_string()))
+            });
+        }
+    }
+}
+
+fn key_picker(ui: &mut egui::Ui, label: &str, slot: &mut Option<PathBuf>) {
+    ui.horizontal(|ui| {
+        if ui.button(label).clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("MLA key", &["mlapub", "mlapriv"])
+                .pick_file()
+        {
+            *slot = Some(path);
+        }
+        match slot {
+            Some(p) => {
+                ui.monospace(p.display().to_string());
+                if ui.small_button("✖").clicked() {
+                    *slot = None;
+                }
+            }
+            None => {
+                ui.weak("(none)");
+            }
+        }
+    });
+}
+
+fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut Vec<PathBuf>) {
+    ui.horizontal(|ui| {
+        if ui.button(label).clicked()
+            && let Some(paths) = rfd::FileDialog::new()
+                .add_filter("MLA key", exts)
+                .pick_files()
+        {
+            slots.extend(paths);
+        }
+        if !slots.is_empty() && ui.small_button("clear").clicked() {
+            slots.clear();
+        }
+    });
+    for p in slots.iter() {
+        ui.monospace(format!("  {}", p.display()));
     }
 }
