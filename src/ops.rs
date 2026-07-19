@@ -47,7 +47,18 @@ impl From<io::Error> for CoreError {
 }
 
 fn mla_err(e: mla::errors::Error) -> CoreError {
-    CoreError::Mla(format!("{e:?}"))
+    use mla::errors::Error as E;
+    match e {
+        E::NoValidSignatureFound => CoreError::Mla(
+            "signature verification FAILED: none of the supplied keys match \
+             this archive's signature"
+                .to_owned(),
+        ),
+        E::SignatureVerificationAskedButNoSignatureLayerFound => CoreError::Mla(
+            "signature verification was requested but this archive is not signed".to_owned(),
+        ),
+        other => CoreError::Mla(format!("{other:?}")),
+    }
 }
 
 /// Whether an archive uses encryption / signature (read without any key).
@@ -55,6 +66,16 @@ fn mla_err(e: mla::errors::Error) -> CoreError {
 pub struct ArchiveInfo {
     pub encryption: bool,
     pub signature: bool,
+}
+
+/// Outcome of signature verification when opening an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    /// No verification key was supplied; the signature (if any) was not checked.
+    NotRequested,
+    /// Verification was requested and succeeded.
+    /// `matched` of `supplied` keys verified the signature (matched >= 1).
+    Verified { matched: usize, supplied: usize },
 }
 
 /// Options for creating an archive.
@@ -197,17 +218,25 @@ pub fn list_entries(
     archive: &Path,
     decryption_keys: &[PathBuf],
     verification_keys: &[PathBuf],
-) -> Result<Vec<String>, CoreError> {
+) -> Result<(Vec<String>, Verification), CoreError> {
     let src = BufReader::new(File::open(archive)?);
     let config = build_reader_config(decryption_keys, verification_keys)?;
-    let (reader, _verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
+    let (reader, verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
     let mut names: Vec<String> = reader
         .list_entries()
         .map_err(mla_err)?
         .map(EntryName::raw_content_to_escaped_string)
         .collect();
     names.sort();
-    Ok(names)
+    let verification = if verification_keys.is_empty() {
+        Verification::NotRequested
+    } else {
+        Verification::Verified {
+            matched: verified.len(),
+            supplied: verification_keys.len(),
+        }
+    };
+    Ok((names, verification))
 }
 
 /// Extract entries to `output_dir`. `selected` holds
@@ -219,13 +248,13 @@ pub fn extract(
     verification_keys: &[PathBuf],
     selected: &HashSet<String>,
     output_dir: &Path,
-) -> Result<usize, CoreError> {
+) -> Result<(usize, Verification), CoreError> {
     fs::create_dir_all(output_dir)?;
     let canonical_out = fs::canonicalize(output_dir)?;
 
     let src = BufReader::new(File::open(archive)?);
     let config = build_reader_config(decryption_keys, verification_keys)?;
-    let (mut reader, _verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
+    let (mut reader, verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
 
     let names: Vec<EntryName> = reader.list_entries().map_err(mla_err)?.cloned().collect();
 
@@ -250,7 +279,15 @@ pub fn extract(
         io::copy(&mut entry.data, &mut out)?;
         count += 1;
     }
-    Ok(count)
+    let verification = if verification_keys.is_empty() {
+        Verification::NotRequested
+    } else {
+        Verification::Verified {
+            matched: verified.len(),
+            supplied: verification_keys.len(),
+        }
+    };
+    Ok((count, verification))
 }
 
 /// Join `rel` under `base`, refusing absolute paths, `..`, or anything that
@@ -376,13 +413,21 @@ mod tests {
         assert!(info.signature);
 
         // List with the matching keys.
-        let names = list_entries(&archive, &[recv_priv.clone()], &[send_pub.clone()]).unwrap();
+        let (names, verification) =
+            list_entries(&archive, &[recv_priv.clone()], &[send_pub.clone()]).unwrap();
         assert_eq!(names.len(), 1);
         assert!(names[0].contains("hello.txt"));
+        assert_eq!(
+            verification,
+            Verification::Verified {
+                matched: 1,
+                supplied: 1
+            }
+        );
 
         // Extract everything and confirm the bytes round-trip.
         let outdir = d.join("extracted");
-        let n = extract(
+        let (n, verification) = extract(
             &archive,
             &[recv_priv.clone()],
             &[send_pub.clone()],
@@ -391,6 +436,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 1);
+        assert_eq!(
+            verification,
+            Verification::Verified {
+                matched: 1,
+                supplied: 1
+            }
+        );
         assert_eq!(fs::read(outdir.join("hello.txt")).unwrap(), b"hello mla");
     }
 
@@ -415,14 +467,48 @@ mod tests {
         assert!(!info.encryption);
         assert!(!info.signature);
 
-        let names = list_entries(&archive, &[], &[]).unwrap();
+        let (names, verification) = list_entries(&archive, &[], &[]).unwrap();
         assert_eq!(names.len(), 1);
+        assert_eq!(verification, Verification::NotRequested);
 
         let outdir = d.join("out");
-        assert_eq!(
-            extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap(),
-            1
-        );
+        let (n, verification) = extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(verification, Verification::NotRequested);
         assert_eq!(fs::read(outdir.join("data.bin")).unwrap(), vec![7u8; 4096]);
+    }
+
+    #[test]
+    fn wrong_verification_key_fails() {
+        with_large_stack(wrong_verification_key_fails_body);
+    }
+
+    fn wrong_verification_key_fails_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        // Two signers: A signs the archive, B is the wrong verification key.
+        let (_sender_a_pub, sender_a_priv) = generate_keypair(&d.join("sender_a")).unwrap();
+        let (sender_b_pub, _sender_b_priv) = generate_keypair(&d.join("sender_b")).unwrap();
+
+        let input = d.join("hello.txt");
+        fs::write(&input, b"hello mla").unwrap();
+
+        let archive = d.join("signed.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(input.clone(), "hello.txt".to_string())],
+            encryption_keys: vec![],
+            signing_keys: vec![sender_a_priv.clone()],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+
+        // Listing with the wrong verification key must fail loudly.
+        let err = list_entries(&archive, &[], &[sender_b_pub.clone()]).unwrap_err();
+        assert!(
+            err.to_string().contains("signature verification FAILED"),
+            "unexpected error: {err}"
+        );
     }
 }

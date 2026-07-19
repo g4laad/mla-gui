@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::ops::{self, ArchiveInfo, CreateOptions};
+use crate::ops::{self, ArchiveInfo, CreateOptions, Verification};
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -16,8 +16,8 @@ enum Tab {
 enum JobResult {
     Keygen(Result<(PathBuf, PathBuf), String>),
     Info(Result<ArchiveInfo, String>),
-    List(Result<Vec<String>, String>),
-    Extract(Result<usize, String>),
+    List(Result<(Vec<String>, Verification), String>),
+    Extract(Result<(usize, Verification), String>),
     Create(Result<usize, String>),
 }
 
@@ -36,6 +36,7 @@ pub struct MlaGuiApp {
     entries: Vec<String>,
     selected: HashSet<String>,
     extract_dir: Option<PathBuf>,
+    verification: Option<Verification>,
 
     // Create state.
     create_inputs: Vec<(PathBuf, String)>,
@@ -97,13 +98,22 @@ impl MlaGuiApp {
                     info.encryption, info.signature
                 );
             }
-            JobResult::List(Ok(names)) => {
-                self.status = format!("Listed {} entries", names.len());
+            JobResult::List(Ok((names, verification))) => {
+                self.status = format!(
+                    "Listed {} entries · {}",
+                    names.len(),
+                    verification_text(verification)
+                );
+                self.verification = Some(verification);
                 self.selected.clear();
                 self.entries = names;
             }
-            JobResult::Extract(Ok(n)) => {
-                self.status = format!("Extracted {n} entries");
+            JobResult::Extract(Ok((n, verification))) => {
+                self.status = format!(
+                    "Extracted {n} entries · {}",
+                    verification_text(verification)
+                );
+                self.verification = Some(verification);
             }
             JobResult::Create(Ok(n)) => {
                 self.status = format!("Created archive with {n} entries");
@@ -202,6 +212,7 @@ impl MlaGuiApp {
                 self.archive_info = None;
                 self.entries.clear();
                 self.selected.clear();
+                self.verification = None;
                 self.spawn_job(ctx, move || {
                     JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
                 });
@@ -221,6 +232,12 @@ impl MlaGuiApp {
                 ui.colored_label(
                     egui::Color32::YELLOW,
                     "This archive is encrypted — select a decryption private key.",
+                );
+            }
+            if info.signature && self.verification_key.is_none() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "This archive is signed — select a verification key, or its contents will be UNVERIFIED.",
                 );
             }
         }
@@ -252,6 +269,27 @@ impl MlaGuiApp {
             self.spawn_job(ctx, move || {
                 JobResult::List(ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()))
             });
+        }
+
+        // Persistent verification verdict after a successful list/extract.
+        if let Some(verification) = self.verification {
+            match verification {
+                Verification::Verified { matched, supplied } => {
+                    ui.colored_label(
+                        egui::Color32::GREEN,
+                        format!("Signature verified ({matched}/{supplied} keys)."),
+                    );
+                }
+                Verification::NotRequested => {
+                    let signed_or_unknown = self.archive_info.map(|i| i.signature).unwrap_or(true);
+                    if signed_or_unknown {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Contents are NOT authenticated (no verification key used).",
+                        );
+                    }
+                }
+            }
         }
 
         // Entry list with selection.
@@ -455,6 +493,15 @@ fn key_picker(ui: &mut egui::Ui, label: &str, slot: &mut Option<PathBuf>) {
             }
         }
     });
+}
+
+fn verification_text(v: Verification) -> String {
+    match v {
+        Verification::NotRequested => "signature not verified".to_owned(),
+        Verification::Verified { matched, supplied } => {
+            format!("signature verified ({matched}/{supplied} keys)")
+        }
+    }
 }
 
 fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut Vec<PathBuf>) {
