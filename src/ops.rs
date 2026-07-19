@@ -307,3 +307,111 @@ pub fn create(opts: &CreateOptions) -> Result<usize, CoreError> {
     writer.finalize().map_err(mla_err)?;
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// mla's post-quantum crypto uses large stack buffers; in debug builds the
+    /// default 2 MiB test-thread stack overflows. Run the body on a big stack.
+    fn with_large_stack<F: FnOnce() + Send + 'static>(f: F) {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn safe_join_rejects_traversal_and_absolute() {
+        let base = Path::new("/tmp/base");
+        assert!(safe_join(base, Path::new("../evil")).is_err());
+        assert!(safe_join(base, Path::new("a/../../evil")).is_err());
+        assert!(safe_join(base, Path::new("/etc/passwd")).is_err());
+        let ok = safe_join(base, Path::new("a/b.txt")).unwrap();
+        assert_eq!(ok, Path::new("/tmp/base/a/b.txt"));
+    }
+
+    #[test]
+    fn keygen_create_info_list_extract_roundtrip() {
+        with_large_stack(keygen_create_info_list_extract_roundtrip_body);
+    }
+
+    fn keygen_create_info_list_extract_roundtrip_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        // Keys: receiver (encryption/decryption) and sender (signing/verify).
+        let (recv_pub, recv_priv) = generate_keypair(&d.join("receiver")).unwrap();
+        let (send_pub, send_priv) = generate_keypair(&d.join("sender")).unwrap();
+        assert!(recv_pub.exists() && recv_priv.exists());
+
+        // Input file.
+        let input = d.join("hello.txt");
+        fs::write(&input, b"hello mla").unwrap();
+
+        // Create an encrypted + signed + compressed archive.
+        let archive = d.join("out.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(input.clone(), "hello.txt".to_string())],
+            encryption_keys: vec![recv_pub.clone()],
+            signing_keys: vec![send_priv.clone()],
+            compression_level: Some(5),
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+
+        // Info reflects the chosen layers.
+        let info = read_archive_info(&archive).unwrap();
+        assert!(info.encryption);
+        assert!(info.signature);
+
+        // List with the matching keys.
+        let names = list_entries(&archive, &[recv_priv.clone()], &[send_pub.clone()]).unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].contains("hello.txt"));
+
+        // Extract everything and confirm the bytes round-trip.
+        let outdir = d.join("extracted");
+        let n = extract(
+            &archive,
+            &[recv_priv.clone()],
+            &[send_pub.clone()],
+            &HashSet::new(),
+            &outdir,
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fs::read(outdir.join("hello.txt")).unwrap(), b"hello mla");
+    }
+
+    #[test]
+    fn create_plaintext_then_read_without_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let input = d.join("data.bin");
+        fs::write(&input, vec![7u8; 4096]).unwrap();
+
+        let archive = d.join("plain.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(input.clone(), "data.bin".to_string())],
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+
+        let info = read_archive_info(&archive).unwrap();
+        assert!(!info.encryption);
+        assert!(!info.signature);
+
+        let names = list_entries(&archive, &[], &[]).unwrap();
+        assert_eq!(names.len(), 1);
+
+        let outdir = d.join("out");
+        assert_eq!(extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap(), 1);
+        assert_eq!(fs::read(outdir.join("data.bin")).unwrap(), vec![7u8; 4096]);
+    }
+}
