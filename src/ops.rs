@@ -1,1 +1,309 @@
-// src/ops.rs  (temporary stub, replaced in Step 2)
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter};
+use std::path::{Component, Path, PathBuf};
+
+use mla::ArchiveReader;
+use mla::ArchiveWriter;
+use mla::config::{ArchiveReaderConfig, ArchiveWriterConfig};
+use mla::crypto::mlakey::{
+    MLADecryptionPrivateKey, MLAEncryptionPublicKey, MLAPrivateKey, MLAPublicKey,
+    MLASignatureVerificationPublicKey, MLASigningPrivateKey, generate_mla_keypair,
+};
+use mla::entry::EntryName;
+
+/// All errors surfaced to the UI as human-readable strings.
+#[derive(Debug)]
+pub enum CoreError {
+    Io(io::Error),
+    Mla(String),
+    InvalidKey(PathBuf),
+    UnsafeEntryName(String),
+    NoInputs,
+    EntryMissing(String),
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::Io(e) => write!(f, "I/O error: {e}"),
+            CoreError::Mla(e) => write!(f, "MLA error: {e}"),
+            CoreError::InvalidKey(p) => write!(f, "Invalid MLA key file: {}", p.display()),
+            CoreError::UnsafeEntryName(n) => {
+                write!(f, "Refusing unsafe entry name/path: {n}")
+            }
+            CoreError::NoInputs => write!(f, "No input files selected"),
+            CoreError::EntryMissing(n) => write!(f, "Entry not found in archive: {n}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl From<io::Error> for CoreError {
+    fn from(e: io::Error) -> Self {
+        CoreError::Io(e)
+    }
+}
+
+fn mla_err(e: mla::errors::Error) -> CoreError {
+    CoreError::Mla(format!("{e:?}"))
+}
+
+/// Whether an archive uses encryption / signature (read without any key).
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveInfo {
+    pub encryption: bool,
+    pub signature: bool,
+}
+
+/// Options for creating an archive.
+#[derive(Debug, Clone, Default)]
+pub struct CreateOptions {
+    pub output: PathBuf,
+    /// (source file on disk, entry name inside the archive)
+    pub inputs: Vec<(PathBuf, String)>,
+    /// `.mlapub` files; empty => archive is NOT encrypted.
+    pub encryption_keys: Vec<PathBuf>,
+    /// `.mlapriv` files; empty => archive is NOT signed.
+    pub signing_keys: Vec<PathBuf>,
+    /// `Some(level)` compresses at `level` (0..=11); `None` disables compression.
+    pub compression_level: Option<u32>,
+}
+
+/// Generate a keypair, writing `<prefix>.mlapub` and `<prefix>.mlapriv`.
+/// Returns the two written paths.
+pub fn generate_keypair(output_prefix: &Path) -> Result<(PathBuf, PathBuf), CoreError> {
+    let pub_path = output_prefix.with_extension("mlapub");
+    let priv_path = output_prefix.with_extension("mlapriv");
+
+    // NOTE: generate_mla_keypair returns (private, public).
+    let (privkey, pubkey) = generate_mla_keypair().map_err(mla_err)?;
+
+    let mut pub_file = File::create(&pub_path)?;
+    pubkey.serialize_public_key(&mut pub_file).map_err(mla_err)?;
+
+    let mut priv_file = create_private_file(&priv_path)?;
+    privkey.serialize_private_key(&mut priv_file).map_err(mla_err)?;
+
+    Ok((pub_path, priv_path))
+}
+
+/// Create a private key file with restrictive permissions on Unix (0o600).
+fn create_private_file(path: &Path) -> Result<File, CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        File::create(path).map_err(Into::into)
+    }
+}
+
+fn load_encryption_public_keys(paths: &[PathBuf]) -> Result<Vec<MLAEncryptionPublicKey>, CoreError> {
+    let mut out = Vec::new();
+    for p in paths {
+        let mut f = File::open(p)?;
+        let (enc, _verif) = MLAPublicKey::deserialize_public_key(&mut f)
+            .map_err(|_| CoreError::InvalidKey(p.clone()))?
+            .get_public_keys();
+        out.push(enc);
+    }
+    Ok(out)
+}
+
+fn load_verification_keys(
+    paths: &[PathBuf],
+) -> Result<Vec<MLASignatureVerificationPublicKey>, CoreError> {
+    let mut out = Vec::new();
+    for p in paths {
+        let mut f = File::open(p)?;
+        let (_enc, verif) = MLAPublicKey::deserialize_public_key(&mut f)
+            .map_err(|_| CoreError::InvalidKey(p.clone()))?
+            .get_public_keys();
+        out.push(verif);
+    }
+    Ok(out)
+}
+
+fn load_decryption_keys(paths: &[PathBuf]) -> Result<Vec<MLADecryptionPrivateKey>, CoreError> {
+    let mut out = Vec::new();
+    for p in paths {
+        let mut f = File::open(p)?;
+        let (dec, _sign) = MLAPrivateKey::deserialize_private_key(&mut f)
+            .map_err(|_| CoreError::InvalidKey(p.clone()))?
+            .get_private_keys();
+        out.push(dec);
+    }
+    Ok(out)
+}
+
+fn load_signing_keys(paths: &[PathBuf]) -> Result<Vec<MLASigningPrivateKey>, CoreError> {
+    let mut out = Vec::new();
+    for p in paths {
+        let mut f = File::open(p)?;
+        let (_dec, sign) = MLAPrivateKey::deserialize_private_key(&mut f)
+            .map_err(|_| CoreError::InvalidKey(p.clone()))?
+            .get_private_keys();
+        out.push(sign);
+    }
+    Ok(out)
+}
+
+/// Read whether an archive is encrypted/signed without needing any key.
+pub fn read_archive_info(archive: &Path) -> Result<ArchiveInfo, CoreError> {
+    let mut f = BufReader::new(File::open(archive)?);
+    let info = mla::info::read_info(&mut f).map_err(mla_err)?;
+    Ok(ArchiveInfo {
+        encryption: info.is_encryption_enabled(),
+        signature: info.is_signature_enabled(),
+    })
+}
+
+fn build_reader_config(
+    decryption_keys: &[PathBuf],
+    verification_keys: &[PathBuf],
+) -> Result<ArchiveReaderConfig, CoreError> {
+    let incomplete = if verification_keys.is_empty() {
+        ArchiveReaderConfig::without_signature_verification()
+    } else {
+        let vk = load_verification_keys(verification_keys)?;
+        ArchiveReaderConfig::with_signature_verification(&vk)
+    };
+    let config = if decryption_keys.is_empty() {
+        incomplete.without_encryption()
+    } else {
+        let dk = load_decryption_keys(decryption_keys)?;
+        incomplete.with_encryption_accept_unencrypted(&dk)
+    };
+    Ok(config)
+}
+
+/// List entry identifiers (lossless escaped strings), sorted.
+pub fn list_entries(
+    archive: &Path,
+    decryption_keys: &[PathBuf],
+    verification_keys: &[PathBuf],
+) -> Result<Vec<String>, CoreError> {
+    let src = BufReader::new(File::open(archive)?);
+    let config = build_reader_config(decryption_keys, verification_keys)?;
+    let (reader, _verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
+    let mut names: Vec<String> = reader
+        .list_entries()
+        .map_err(mla_err)?
+        .map(EntryName::raw_content_to_escaped_string)
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Extract entries to `output_dir`. `selected` holds
+/// `raw_content_to_escaped_string()` ids; an empty set means "extract all".
+/// Returns the number of entries written.
+pub fn extract(
+    archive: &Path,
+    decryption_keys: &[PathBuf],
+    verification_keys: &[PathBuf],
+    selected: &HashSet<String>,
+    output_dir: &Path,
+) -> Result<usize, CoreError> {
+    fs::create_dir_all(output_dir)?;
+    let canonical_out = fs::canonicalize(output_dir)?;
+
+    let src = BufReader::new(File::open(archive)?);
+    let config = build_reader_config(decryption_keys, verification_keys)?;
+    let (mut reader, _verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
+
+    let names: Vec<EntryName> = reader.list_entries().map_err(mla_err)?.cloned().collect();
+
+    let mut count = 0usize;
+    for name in names {
+        let id = name.raw_content_to_escaped_string();
+        if !selected.is_empty() && !selected.contains(&id) {
+            continue;
+        }
+        let rel = name.to_pathbuf().map_err(|_| CoreError::UnsafeEntryName(id.clone()))?;
+        let dest = safe_join(&canonical_out, &rel)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut entry = reader
+            .get_entry(name.clone())
+            .map_err(mla_err)?
+            .ok_or_else(|| CoreError::EntryMissing(id.clone()))?;
+        let mut out = BufWriter::new(File::create(&dest)?);
+        io::copy(&mut entry.data, &mut out)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Join `rel` under `base`, refusing absolute paths, `..`, or anything that
+/// escapes `base`. `base` must already be canonicalized.
+fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
+    if rel.is_absolute() {
+        return Err(CoreError::UnsafeEntryName(rel.display().to_string()));
+    }
+    let mut out = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::UnsafeEntryName(rel.display().to_string()));
+            }
+        }
+    }
+    if !out.starts_with(base) {
+        return Err(CoreError::UnsafeEntryName(rel.display().to_string()));
+    }
+    Ok(out)
+}
+
+/// Create an archive per `opts`. Returns number of entries added.
+pub fn create(opts: &CreateOptions) -> Result<usize, CoreError> {
+    if opts.inputs.is_empty() {
+        return Err(CoreError::NoInputs);
+    }
+    let enc = load_encryption_public_keys(&opts.encryption_keys)?;
+    let sign = load_signing_keys(&opts.signing_keys)?;
+
+    let base = match (enc.is_empty(), sign.is_empty()) {
+        (false, false) => ArchiveWriterConfig::with_encryption_with_signature(&enc, &sign),
+        (false, true) => ArchiveWriterConfig::with_encryption_without_signature(&enc),
+        (true, false) => ArchiveWriterConfig::without_encryption_with_signature(&sign),
+        (true, true) => ArchiveWriterConfig::without_encryption_without_signature(),
+    }
+    .map_err(|e| CoreError::Mla(format!("{e:?}")))?;
+
+    let config = match opts.compression_level {
+        Some(level) => base
+            .with_compression_level(level)
+            .map_err(|e| CoreError::Mla(format!("{e:?}")))?,
+        None => base.without_compression(),
+    };
+
+    let out = BufWriter::new(File::create(&opts.output)?);
+    let mut writer = ArchiveWriter::from_config(out, config).map_err(mla_err)?;
+
+    let mut count = 0usize;
+    for (path, name) in &opts.inputs {
+        let entry_name =
+            EntryName::from_path(name).map_err(|_| CoreError::UnsafeEntryName(name.clone()))?;
+        let file = File::open(path)?;
+        let size = file.metadata()?.len();
+        writer
+            .add_entry(entry_name, size, BufReader::new(file))
+            .map_err(mla_err)?;
+        count += 1;
+    }
+    writer.finalize().map_err(mla_err)?;
+    Ok(count)
+}
