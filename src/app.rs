@@ -371,6 +371,14 @@ impl MlaGuiApp {
                     self.create_inputs.push((path, name));
                 }
             }
+            if ui.button("Add folder…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                match ops::collect_dir_inputs(&dir) {
+                    Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                    Err(e) => self.status = format!("Error: {e}"),
+                }
+            }
             if ui.button("Clear").clicked() {
                 self.create_inputs.clear();
             }
