@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::ops::{self, ArchiveInfo, CreateOptions, Verification};
+use crate::ops::{self, ArchiveInfo, CreateOptions, EntryMeta, Verification};
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -16,7 +16,7 @@ enum Tab {
 enum JobResult {
     Keygen(Result<(PathBuf, PathBuf), String>),
     Info(Result<ArchiveInfo, String>),
-    List(Result<(Vec<String>, Verification), String>),
+    List(Result<(Vec<EntryMeta>, Verification), String>),
     Extract(Result<(usize, Verification), String>),
     Create(Result<usize, String>),
 }
@@ -31,9 +31,9 @@ pub struct MlaGuiApp {
     // Open / inspect / extract state.
     archive_path: Option<PathBuf>,
     archive_info: Option<ArchiveInfo>,
-    decryption_key: Option<PathBuf>,
-    verification_key: Option<PathBuf>,
-    entries: Vec<String>,
+    decryption_keys: Vec<PathBuf>,
+    verification_keys: Vec<PathBuf>,
+    entries: Vec<EntryMeta>,
     selected: HashSet<String>,
     extract_dir: Option<PathBuf>,
     verification: Option<Verification>,
@@ -234,13 +234,13 @@ impl MlaGuiApp {
                 if info.encryption { "yes" } else { "no" },
                 if info.signature { "yes" } else { "no" },
             ));
-            if info.encryption && self.decryption_key.is_none() {
+            if info.encryption && self.decryption_keys.is_empty() {
                 ui.colored_label(
                     egui::Color32::YELLOW,
                     "This archive is encrypted — select a decryption private key.",
                 );
             }
-            if info.signature && self.verification_key.is_none() {
+            if info.signature && self.verification_keys.is_empty() {
                 ui.colored_label(
                     egui::Color32::YELLOW,
                     "This archive is signed — select a verification key, or its contents will be UNVERIFIED.",
@@ -252,11 +252,17 @@ impl MlaGuiApp {
         ui.separator();
 
         // Optional keys.
-        key_picker(ui, "Decryption key (.mlapriv)", &mut self.decryption_key);
-        key_picker(
+        multi_key_picker(
             ui,
-            "Signature verification key (.mlapub)",
-            &mut self.verification_key,
+            "Decryption keys (.mlapriv)",
+            &["mlapriv"],
+            &mut self.decryption_keys,
+        );
+        multi_key_picker(
+            ui,
+            "Verification keys (.mlapub)",
+            &["mlapub"],
+            &mut self.verification_keys,
         );
         ui.small(
             "Leave the verification key empty to skip signature verification. \
@@ -270,8 +276,8 @@ impl MlaGuiApp {
             .clicked()
         {
             let archive = self.archive_path.clone().unwrap();
-            let dec: Vec<PathBuf> = self.decryption_key.clone().into_iter().collect();
-            let ver: Vec<PathBuf> = self.verification_key.clone().into_iter().collect();
+            let dec = self.decryption_keys.clone();
+            let ver = self.verification_keys.clone();
             self.spawn_job(ctx, move || {
                 JobResult::List(ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()))
             });
@@ -303,7 +309,7 @@ impl MlaGuiApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Select all").clicked() {
-                    self.selected = self.entries.iter().cloned().collect();
+                    self.selected = self.entries.iter().map(|m| m.id.clone()).collect();
                 }
                 if ui.button("Select none").clicked() {
                     self.selected.clear();
@@ -313,13 +319,14 @@ impl MlaGuiApp {
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .show(ui, |ui| {
-                    for name in &self.entries {
-                        let mut checked = self.selected.contains(name);
-                        if ui.checkbox(&mut checked, name).changed() {
+                    for meta in &self.entries {
+                        let mut checked = self.selected.contains(&meta.id);
+                        let label = format!("{}  ({})", meta.id, format_size(meta.size));
+                        if ui.checkbox(&mut checked, label).changed() {
                             if checked {
-                                self.selected.insert(name.clone());
+                                self.selected.insert(meta.id.clone());
                             } else {
-                                self.selected.remove(name);
+                                self.selected.remove(&meta.id);
                             }
                         }
                     }
@@ -348,8 +355,8 @@ impl MlaGuiApp {
                 .clicked()
             {
                 let archive = self.archive_path.clone().unwrap();
-                let dec: Vec<PathBuf> = self.decryption_key.clone().into_iter().collect();
-                let ver: Vec<PathBuf> = self.verification_key.clone().into_iter().collect();
+                let dec = self.decryption_keys.clone();
+                let ver = self.verification_keys.clone();
                 let sel = self.selected.clone();
                 let out = self.extract_dir.clone().unwrap();
                 self.spawn_job(ctx, move || {
@@ -515,29 +522,6 @@ impl MlaGuiApp {
     }
 }
 
-fn key_picker(ui: &mut egui::Ui, label: &str, slot: &mut Option<PathBuf>) {
-    ui.horizontal(|ui| {
-        if ui.button(label).clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("MLA key", &["mlapub", "mlapriv"])
-                .pick_file()
-        {
-            *slot = Some(path);
-        }
-        match slot {
-            Some(p) => {
-                ui.monospace(p.display().to_string());
-                if ui.small_button("✖").clicked() {
-                    *slot = None;
-                }
-            }
-            None => {
-                ui.weak("(none)");
-            }
-        }
-    });
-}
-
 fn verification_text(v: Verification) -> String {
     match v {
         Verification::NotRequested => "signature not verified".to_owned(),
@@ -562,5 +546,21 @@ fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut V
     });
     for p in slots.iter() {
         ui.monospace(format!("  {}", p.display()));
+    }
+}
+
+/// Format a byte count as a human-readable size using binary (1024) units.
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
