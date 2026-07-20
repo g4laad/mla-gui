@@ -312,6 +312,44 @@ fn safe_join(base: &Path, rel: &Path) -> Result<PathBuf, CoreError> {
     Ok(out)
 }
 
+/// Recursively collect files under `root` as `(source path, entry name)`
+/// pairs for `CreateOptions::inputs`. Entry names are `<root dir name>/<relative
+/// path>` joined with `/`. Symlinks are skipped; hidden files are included;
+/// empty directories produce nothing. Results are sorted by entry name.
+pub fn collect_dir_inputs(root: &Path) -> Result<Vec<(PathBuf, String)>, CoreError> {
+    let root_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dir".to_owned());
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| CoreError::UnsafeEntryName(path.display().to_string()))?;
+                let mut name = root_name.clone();
+                for comp in rel.components() {
+                    name.push('/');
+                    name.push_str(&comp.as_os_str().to_string_lossy());
+                }
+                out.push((path, name));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(out)
+}
+
 /// Create an archive per `opts`. Returns number of entries added.
 pub fn create(opts: &CreateOptions) -> Result<usize, CoreError> {
     if opts.inputs.is_empty() {
