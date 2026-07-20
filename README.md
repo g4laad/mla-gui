@@ -20,6 +20,15 @@ no web view, no bundled runtime.
 Operations run on a background thread with an `mpsc` result channel, so the UI
 never blocks.
 
+## Install
+
+Prebuilt (unsigned) binaries for Linux, Windows, and macOS are attached to
+each [GitHub release](../../releases). Download the archive for your
+platform, unpack it, and run `mla-gui`.
+
+On macOS you may need to clear the quarantine flag:
+`xattr -d com.apple.quarantine ./mla-gui`.
+
 ## Build & run
 
 Requires a stable Rust toolchain (edition 2024).
