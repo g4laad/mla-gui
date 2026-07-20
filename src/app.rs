@@ -358,6 +358,31 @@ impl MlaGuiApp {
     fn create_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Create an archive");
 
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            for file in dropped {
+                let Some(path) = file.path else { continue };
+                if path.is_dir() {
+                    match ops::collect_dir_inputs(&path) {
+                        Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                        Err(e) => self.status = format!("Error: {e}"),
+                    }
+                } else {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "entry".to_owned());
+                    self.create_inputs.push((path, name));
+                }
+            }
+        }
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.colored_label(
+                egui::Color32::LIGHT_BLUE,
+                "Drop files or folders to add them",
+            );
+        }
+
         // Inputs.
         ui.horizontal(|ui| {
             if ui.button("Add files…").clicked()
