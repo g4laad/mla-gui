@@ -6,7 +6,7 @@ description = "A native, modern GUI for MLA (Multi Layer Archive) archives"
 license = "LGPL-3.0-only"
 
 [dependencies]
-eframe = "0.35"
+eframe = { version = "0.35", features = ["persistence"] }
 egui = "0.35"
 mla = "2.1.0"
 rfd = "0.17"

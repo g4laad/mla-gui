@@ -12,6 +12,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "MLA GUI",
         native_options,
-        Box::new(|_cc| Ok(Box::new(app::MlaGuiApp::new()))),
+        Box::new(|cc| Ok(Box::new(app::MlaGuiApp::new(cc)))),
     )
 }
