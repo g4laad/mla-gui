@@ -466,10 +466,11 @@ mod tests {
         assert!(info.signature);
 
         // List with the matching keys.
-        let (names, verification) =
+        let (entries, verification) =
             list_entries(&archive, &[recv_priv.clone()], &[send_pub.clone()]).unwrap();
-        assert_eq!(names.len(), 1);
-        assert!(names[0].contains("hello.txt"));
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].id.contains("hello.txt"));
+        assert_eq!(entries[0].size, "hello mla".len() as u64);
         assert_eq!(
             verification,
             Verification::Verified {
@@ -520,8 +521,9 @@ mod tests {
         assert!(!info.encryption);
         assert!(!info.signature);
 
-        let (names, verification) = list_entries(&archive, &[], &[]).unwrap();
-        assert_eq!(names.len(), 1);
+        let (entries, verification) = list_entries(&archive, &[], &[]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].size, 4096);
         assert_eq!(verification, Verification::NotRequested);
 
         let outdir = d.join("out");
@@ -534,6 +536,40 @@ mod tests {
     #[test]
     fn wrong_verification_key_fails() {
         with_large_stack(wrong_verification_key_fails_body);
+    }
+    #[test]
+    fn multi_recipient_open_with_second_key() {
+        with_large_stack(multi_recipient_open_with_second_key_body);
+    }
+
+    fn multi_recipient_open_with_second_key_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        // Two recipients A and B; the archive is encrypted to both public keys.
+        let (a_pub, _a_priv) = generate_keypair(&d.join("recipient_a")).unwrap();
+        let (b_pub, b_priv) = generate_keypair(&d.join("recipient_b")).unwrap();
+
+        let input = d.join("hello.txt");
+        fs::write(&input, b"hello mla").unwrap();
+
+        let archive = d.join("multi.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(input.clone(), "hello.txt".to_string())],
+            encryption_keys: vec![a_pub.clone(), b_pub.clone()],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+
+        // Opening with ONLY B's private key must succeed — the multi-recipient
+        // contract the multi-key UI now exposes.
+        let (entries, verification) = list_entries(&archive, &[b_priv.clone()], &[]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].id.contains("hello.txt"));
+        assert_eq!(entries[0].size, "hello mla".len() as u64);
+        assert_eq!(verification, Verification::NotRequested);
     }
 
     fn wrong_verification_key_fails_body() {
