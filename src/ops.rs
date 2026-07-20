@@ -68,6 +68,13 @@ pub struct ArchiveInfo {
     pub signature: bool,
 }
 
+/// One listed archive entry: escaped identifier + decompressed size in bytes.
+#[derive(Debug, Clone)]
+pub struct EntryMeta {
+    pub id: String,
+    pub size: u64,
+}
+
 /// Outcome of signature verification when opening an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
@@ -213,21 +220,29 @@ fn build_reader_config(
     Ok(config)
 }
 
-/// List entry identifiers (lossless escaped strings), sorted.
+/// List entries with their decompressed sizes, keyed by lossless escaped ids.
 pub fn list_entries(
     archive: &Path,
     decryption_keys: &[PathBuf],
     verification_keys: &[PathBuf],
-) -> Result<(Vec<String>, Verification), CoreError> {
+) -> Result<(Vec<EntryMeta>, Verification), CoreError> {
     let src = BufReader::new(File::open(archive)?);
     let config = build_reader_config(decryption_keys, verification_keys)?;
-    let (reader, verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
-    let mut names: Vec<String> = reader
-        .list_entries()
-        .map_err(mla_err)?
-        .map(EntryName::raw_content_to_escaped_string)
-        .collect();
-    names.sort();
+    let (mut reader, verified) = ArchiveReader::from_config(src, config).map_err(mla_err)?;
+    let names: Vec<EntryName> = reader.list_entries().map_err(mla_err)?.cloned().collect();
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let id = name.raw_content_to_escaped_string();
+        let entry = reader
+            .get_entry(name)
+            .map_err(mla_err)?
+            .ok_or_else(|| CoreError::EntryMissing(id.clone()))?;
+        entries.push(EntryMeta {
+            id,
+            size: entry.get_size(),
+        });
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
     let verification = if verification_keys.is_empty() {
         Verification::NotRequested
     } else {
@@ -236,7 +251,7 @@ pub fn list_entries(
             supplied: verification_keys.len(),
         }
     };
-    Ok((names, verification))
+    Ok((entries, verification))
 }
 
 /// Extract entries to `output_dir`. `selected` holds
