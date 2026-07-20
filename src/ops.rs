@@ -549,4 +549,57 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn collect_dir_inputs_walks_and_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        fs::create_dir_all(root.join("2024/raw")).unwrap();
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join(".hidden"), b"h").unwrap();
+        fs::write(root.join("2024/raw/b.txt"), b"b").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", root.join("etc_link")).unwrap();
+
+        let inputs = collect_dir_inputs(&root).unwrap();
+        let names: Vec<&str> = inputs.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["photos/.hidden", "photos/2024/raw/b.txt", "photos/a.txt"]
+        );
+    }
+
+    #[test]
+    fn folder_roundtrip_preserves_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let root = d.join("photos");
+        fs::create_dir_all(root.join("2024/raw")).unwrap();
+        fs::write(root.join("a.txt"), b"top").unwrap();
+        fs::write(root.join("2024/raw/b.txt"), b"nested").unwrap();
+
+        let inputs = collect_dir_inputs(&root).unwrap();
+        assert_eq!(inputs.len(), 2);
+
+        let archive = d.join("folder.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs,
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 2);
+
+        let outdir = d.join("out");
+        let (n, verification) = extract(&archive, &[], &[], &HashSet::new(), &outdir).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(verification, Verification::NotRequested);
+        assert_eq!(fs::read(outdir.join("photos/a.txt")).unwrap(), b"top");
+        assert_eq!(
+            fs::read(outdir.join("photos/2024/raw/b.txt")).unwrap(),
+            b"nested"
+        );
+    }
 }
