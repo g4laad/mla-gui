@@ -46,6 +46,11 @@ pub struct MlaGuiApp {
     create_compress: bool,
     create_level: u32,
 
+    /// False when running under the Wayland winit backend, which does not
+    /// deliver file drag-and-drop events. Set once at startup from
+    /// `WAYLAND_DISPLAY`; drives the Create-tab "use the buttons" note.
+    dnd_available: bool,
+
     // Keygen state.
     keygen_prefix: Option<PathBuf>,
 }
@@ -56,6 +61,7 @@ impl MlaGuiApp {
             status: "Ready".to_owned(),
             create_compress: true,
             create_level: 5,
+            dnd_available: std::env::var_os("WAYLAND_DISPLAY").is_none(),
             ..Default::default()
         }
     }
@@ -409,6 +415,10 @@ impl MlaGuiApp {
             }
             ui.label(format!("{} file(s)", self.create_inputs.len()));
         });
+
+        if !self.dnd_available {
+            ui.weak("Drag-and-drop isn't available on Wayland — use the buttons above.");
+        }
 
         if !self.create_inputs.is_empty() {
             egui::ScrollArea::vertical()
