@@ -1,15 +1,29 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 use crate::ops::{self, ArchiveInfo, CreateOptions, EntryMeta, Verification};
 
+// Icon glyphs kept as ASCII-safe unicode escapes (repo convention).
+const ICON_FOLDER: &str = "\u{1F4C1}"; // file folder
+const ICON_FILE: &str = "\u{1F4C4}"; // page
+const ICON_LOCK: &str = "\u{1F512}"; // closed lock
+const ICON_UNLOCK: &str = "\u{1F513}"; // open lock
+const ICON_SIGN: &str = "\u{270D}"; // writing hand
+const ICON_CHECK: &str = "\u{2714}"; // check mark
+const ICON_WARN: &str = "\u{26A0}"; // warning sign
+const ICON_UP: &str = "\u{2B06}"; // up arrow
+const ICON_HOME: &str = "\u{1F3E0}"; // house
+const ICON_KEY: &str = "\u{1F511}"; // key
+
+/// Which workspace the window is showing.
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
-enum Tab {
+enum Mode {
+    /// Browsing and extracting an opened archive (file-manager view).
     #[default]
-    Open,
+    Browse,
+    /// Staging files on disk to write a new archive.
     Create,
-    Keygen,
 }
 
 /// Result of a background job, sent back to the UI thread.
@@ -23,17 +37,25 @@ enum JobResult {
 
 #[derive(Default)]
 pub struct MlaGuiApp {
-    tab: Tab,
+    mode: Mode,
     status: String,
     busy: bool,
     rx: Option<Receiver<JobResult>>,
 
-    // Open / inspect / extract state.
+    /// Right-hand keys/recipients panel visibility.
+    show_keys: bool,
+    /// Keygen modal window visibility.
+    show_keygen: bool,
+
+    // Browse (open / inspect / extract) state.
     archive_path: Option<PathBuf>,
     archive_info: Option<ArchiveInfo>,
     decryption_keys: Vec<PathBuf>,
     verification_keys: Vec<PathBuf>,
     entries: Vec<EntryMeta>,
+    tree: Option<FileTree>,
+    /// Current folder inside the archive, as display path components.
+    current_path: Vec<String>,
     selected: HashSet<String>,
     extract_dir: Option<PathBuf>,
     verification: Option<Verification>,
@@ -46,9 +68,8 @@ pub struct MlaGuiApp {
     create_compress: bool,
     create_level: u32,
 
-    /// False when running under the Wayland winit backend, which does not
-    /// deliver file drag-and-drop events. Set once at startup from
-    /// `WAYLAND_DISPLAY`; drives the Create-tab "use the buttons" note.
+    /// False under the Wayland winit backend, which delivers no file DnD.
+    /// Set once at startup from `WAYLAND_DISPLAY`.
     dnd_available: bool,
 
     // Keygen state.
@@ -56,15 +77,15 @@ pub struct MlaGuiApp {
 }
 
 impl MlaGuiApp {
-    /// Build the app, restoring persisted *settings* from `cc.storage` when
-    /// the `persistence` feature is active. Only key paths, the extract
-    /// directory, and compression prefs are restored — never the archive
-    /// path, entry list, or selection.
+    /// Build the app, restoring persisted *settings* (key paths, extract dir,
+    /// compression prefs) when the `persistence` feature is active. Never the
+    /// archive path, entry list, or selection.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let storage = cc.storage;
         let get = |key: &str| storage.and_then(|s| s.get_string(key));
         Self {
             status: "Ready".to_owned(),
+            show_keys: true,
             decryption_keys: split_paths(get("open.decryption_keys")),
             verification_keys: split_paths(get("open.verification_keys")),
             extract_dir: get("open.extract_dir").map(PathBuf::from),
@@ -125,6 +146,8 @@ impl MlaGuiApp {
                 );
                 self.verification = Some(verification);
                 self.selected.clear();
+                self.tree = Some(build_tree(&names));
+                self.current_path.clear();
                 self.entries = names;
             }
             JobResult::Extract(Ok((n, verification))) => {
@@ -153,43 +176,25 @@ impl eframe::App for MlaGuiApp {
         let ctx = ui.ctx().clone();
         self.poll_job();
 
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("MLA GUI");
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Open, "Open / Extract");
-                ui.selectable_value(&mut self.tab, Tab::Create, "Create");
-                ui.selectable_value(&mut self.tab, Tab::Keygen, "Keygen");
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.label(&self.status);
-            });
-            ui.add_space(2.0);
-        });
-
+        self.toolbar(ui, &ctx);
+        self.security_banner(ui);
+        self.status_bar(ui);
+        if self.show_keys {
+            self.keys_panel(ui);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_enabled_ui(!self.busy, |ui| match self.tab {
-                Tab::Open => self.open_tab(ui, &ctx),
-                Tab::Create => self.create_tab(ui, &ctx),
-                Tab::Keygen => self.keygen_tab(ui, &ctx),
+            ui.add_enabled_ui(!self.busy, |ui| match self.mode {
+                Mode::Browse => self.browse_body(ui, &ctx),
+                Mode::Create => self.create_body(ui),
             });
         });
+        self.keygen_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // Persist convenience *settings* only. Key paths round-trip
         // UTF-8-lossy via `display()`; acceptable for a path cache — these are
-        // paths, never key material. Archive path, entry list, selection,
-        // status, and keygen prefix are intentionally NOT persisted.
+        // paths, never key material.
         storage.set_string("open.decryption_keys", join_paths(&self.decryption_keys));
         storage.set_string(
             "open.verification_keys",
@@ -205,106 +210,57 @@ impl eframe::App for MlaGuiApp {
     }
 }
 
-// Tab bodies.
+// Shell: toolbar, security banner, status bar, keys panel, keygen window.
 impl MlaGuiApp {
-    fn keygen_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Generate a key pair");
-        ui.label("Creates <prefix>.mlapub (share this) and <prefix>.mlapriv (keep secret).");
-        ui.add_space(8.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("Choose output prefix…").clicked()
-                && let Some(path) = rfd::FileDialog::new().set_file_name("mykey").save_file()
-            {
-                self.keygen_prefix = Some(path);
-            }
-            if let Some(p) = &self.keygen_prefix {
-                ui.monospace(p.display().to_string());
-            }
-        });
-
-        ui.add_space(8.0);
-        let can_gen = self.keygen_prefix.is_some();
-        if ui
-            .add_enabled(can_gen, egui::Button::new("Generate key pair"))
-            .clicked()
-        {
-            let prefix = self.keygen_prefix.clone().unwrap();
-            self.spawn_job(ctx, move || {
-                JobResult::Keygen(ops::generate_keypair(&prefix).map_err(|e| e.to_string()))
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("MLA");
+                ui.separator();
+                ui.selectable_value(
+                    &mut self.mode,
+                    Mode::Browse,
+                    format!("{ICON_FOLDER} Browse"),
+                );
+                ui.selectable_value(&mut self.mode, Mode::Create, format!("{ICON_FILE} New"));
+                ui.separator();
+                match self.mode {
+                    Mode::Browse => self.browse_toolbar(ui, ctx),
+                    Mode::Create => self.create_toolbar(ui, ctx),
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.show_keys, format!("{ICON_KEY} Keys"));
+                    if ui.button("Generate keys\u{2026}").clicked() {
+                        self.show_keygen = true;
+                    }
+                });
             });
-        }
+            ui.add_space(4.0);
+        });
     }
 
-    fn open_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Open and extract an archive");
-
-        // Archive selection + auto info read.
-        ui.horizontal(|ui| {
-            if ui.button("Choose .mla archive…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("MLA archive", &["mla"])
-                    .pick_file()
-            {
-                self.archive_path = Some(path.clone());
-                self.archive_info = None;
-                self.entries.clear();
-                self.selected.clear();
-                self.verification = None;
-                self.spawn_job(ctx, move || {
-                    JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
-                });
-            }
-            if let Some(p) = &self.archive_path {
-                ui.monospace(p.display().to_string());
-            }
-        });
-
-        if let Some(info) = self.archive_info {
-            ui.label(format!(
-                "Encryption: {} · Signature: {}",
-                if info.encryption { "yes" } else { "no" },
-                if info.signature { "yes" } else { "no" },
-            ));
-            if info.encryption && self.decryption_keys.is_empty() {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "This archive is encrypted — select a decryption private key.",
-                );
-            }
-            if info.signature && self.verification_keys.is_empty() {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "This archive is signed — select a verification key, or its contents will be UNVERIFIED.",
-                );
-            }
+    fn browse_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button(format!("{ICON_FOLDER} Open\u{2026}")).clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("MLA archive", &["mla"])
+                .pick_file()
+        {
+            self.mode = Mode::Browse;
+            self.archive_path = Some(path.clone());
+            self.archive_info = None;
+            self.entries.clear();
+            self.tree = None;
+            self.current_path.clear();
+            self.selected.clear();
+            self.verification = None;
+            self.spawn_job(ctx, move || {
+                JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
+            });
         }
-
-        ui.add_space(6.0);
-        ui.separator();
-
-        // Optional keys.
-        multi_key_picker(
-            ui,
-            "Decryption keys (.mlapriv)",
-            &["mlapriv"],
-            &mut self.decryption_keys,
-        );
-        multi_key_picker(
-            ui,
-            "Verification keys (.mlapub)",
-            &["mlapub"],
-            &mut self.verification_keys,
-        );
-        ui.small(
-            "Leave the verification key empty to skip signature verification. \
-             Leave the decryption key empty for unencrypted archives.",
-        );
-
-        ui.add_space(6.0);
         let can_list = self.archive_path.is_some();
         if ui
-            .add_enabled(can_list, egui::Button::new("List entries"))
+            .add_enabled(can_list, egui::Button::new("List contents"))
             .clicked()
         {
             let archive = self.archive_path.clone().unwrap();
@@ -314,226 +270,71 @@ impl MlaGuiApp {
                 JobResult::List(ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()))
             });
         }
-
-        // Persistent verification verdict after a successful list/extract.
-        if let Some(verification) = self.verification {
-            match verification {
-                Verification::Verified { matched, supplied } => {
-                    ui.colored_label(
-                        egui::Color32::GREEN,
-                        format!("Signature verified ({matched}/{supplied} keys)."),
-                    );
-                }
-                Verification::NotRequested => {
-                    let signed_or_unknown = self.archive_info.map(|i| i.signature).unwrap_or(true);
-                    if signed_or_unknown {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "Contents are NOT authenticated (no verification key used).",
-                        );
-                    }
-                }
-            }
+        ui.separator();
+        if ui.button("Output folder\u{2026}").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            self.extract_dir = Some(dir);
         }
-
-        // Entry list with selection.
-        if !self.entries.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Select all").clicked() {
-                    self.selected = self.entries.iter().map(|m| m.id.clone()).collect();
-                }
-                if ui.button("Select none").clicked() {
-                    self.selected.clear();
-                }
-                ui.label(format!("{} selected", self.selected.len()));
+        let can_extract =
+            self.archive_path.is_some() && self.extract_dir.is_some() && !self.entries.is_empty();
+        let label = if self.selected.is_empty() {
+            "Extract all"
+        } else {
+            "Extract selected"
+        };
+        if ui
+            .add_enabled(can_extract, egui::Button::new(label))
+            .clicked()
+        {
+            let archive = self.archive_path.clone().unwrap();
+            let dec = self.decryption_keys.clone();
+            let ver = self.verification_keys.clone();
+            let sel = self.selected.clone();
+            let out = self.extract_dir.clone().unwrap();
+            self.spawn_job(ctx, move || {
+                JobResult::Extract(
+                    ops::extract(&archive, &dec, &ver, &sel, &out).map_err(|e| e.to_string()),
+                )
             });
-            egui::ScrollArea::vertical()
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    for meta in &self.entries {
-                        let mut checked = self.selected.contains(&meta.id);
-                        let label = format!("{}  ({})", meta.id, format_size(meta.size));
-                        if ui.checkbox(&mut checked, label).changed() {
-                            if checked {
-                                self.selected.insert(meta.id.clone());
-                            } else {
-                                self.selected.remove(&meta.id);
-                            }
-                        }
-                    }
-                });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Choose output folder…").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.extract_dir = Some(dir);
-                }
-                if let Some(d) = &self.extract_dir {
-                    ui.monospace(d.display().to_string());
-                }
-            });
-
-            let can_extract = self.extract_dir.is_some();
-            let label = if self.selected.is_empty() {
-                "Extract all"
-            } else {
-                "Extract selected"
-            };
-            if ui
-                .add_enabled(can_extract, egui::Button::new(label))
-                .clicked()
-            {
-                let archive = self.archive_path.clone().unwrap();
-                let dec = self.decryption_keys.clone();
-                let ver = self.verification_keys.clone();
-                let sel = self.selected.clone();
-                let out = self.extract_dir.clone().unwrap();
-                self.spawn_job(ctx, move || {
-                    JobResult::Extract(
-                        ops::extract(&archive, &dec, &ver, &sel, &out).map_err(|e| e.to_string()),
-                    )
-                });
-            }
         }
     }
 
-    fn create_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Create an archive");
-
-        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
-        if !dropped.is_empty() {
-            for file in dropped {
-                let Some(path) = file.path else { continue };
-                if path.is_dir() {
-                    match ops::collect_dir_inputs(&path) {
-                        Ok(mut inputs) => self.create_inputs.append(&mut inputs),
-                        Err(e) => self.status = format!("Error: {e}"),
-                    }
-                } else {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "entry".to_owned());
-                    self.create_inputs.push((path, name));
-                }
+    fn create_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button("Add files\u{2026}").clicked()
+            && let Some(paths) = rfd::FileDialog::new().pick_files()
+        {
+            for path in paths {
+                let name = file_name_or(&path, "entry");
+                self.create_inputs.push((path, name));
             }
         }
-        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-            ui.colored_label(
-                egui::Color32::LIGHT_BLUE,
-                "Drop files or folders to add them",
-            );
-        }
-
-        // Inputs.
-        ui.horizontal(|ui| {
-            if ui.button("Add files…").clicked()
-                && let Some(paths) = rfd::FileDialog::new().pick_files()
-            {
-                for path in paths {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "entry".to_owned());
-                    self.create_inputs.push((path, name));
-                }
+        if ui.button("Add folder\u{2026}").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            match ops::collect_dir_inputs(&dir) {
+                Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                Err(e) => self.status = format!("Error: {e}"),
             }
-            if ui.button("Add folder…").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                match ops::collect_dir_inputs(&dir) {
-                    Ok(mut inputs) => self.create_inputs.append(&mut inputs),
-                    Err(e) => self.status = format!("Error: {e}"),
-                }
-            }
-            if ui.button("Clear").clicked() {
-                self.create_inputs.clear();
-            }
-            ui.label(format!("{} file(s)", self.create_inputs.len()));
-        });
-
-        if !self.dnd_available {
-            ui.weak("Drag-and-drop isn't available on Wayland — use the buttons above.");
         }
-
-        if !self.create_inputs.is_empty() {
-            egui::ScrollArea::vertical()
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    let mut remove: Option<usize> = None;
-                    for (i, (path, name)) in self.create_inputs.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("✖").clicked() {
-                                remove = Some(i);
-                            }
-                            ui.monospace(path.display().to_string());
-                            ui.label("→");
-                            ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
-                        });
-                    }
-                    if let Some(i) = remove {
-                        self.create_inputs.remove(i);
-                    }
-                });
+        if ui.button("Clear").clicked() {
+            self.create_inputs.clear();
         }
-
-        ui.add_space(6.0);
         ui.separator();
-
-        // Encryption / signature keys.
-        multi_key_picker(
-            ui,
-            "Encryption keys (.mlapub)",
-            &["mlapub"],
-            &mut self.create_enc_keys,
-        );
-        if self.create_enc_keys.is_empty() {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "No encryption key — archive will NOT be encrypted.",
-            );
+        if ui.button("Save as\u{2026}").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("MLA archive", &["mla"])
+                .set_file_name("archive.mla")
+                .save_file()
+        {
+            self.create_output = Some(path);
         }
-        multi_key_picker(
-            ui,
-            "Signing keys (.mlapriv)",
-            &["mlapriv"],
-            &mut self.create_sign_keys,
-        );
-        if self.create_sign_keys.is_empty() {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "No signing key — archive will NOT be signed (author not authenticated).",
-            );
-        }
-
-        ui.add_space(6.0);
-        ui.checkbox(&mut self.create_compress, "Compress");
-        if self.create_compress {
-            ui.add(egui::Slider::new(&mut self.create_level, 0..=11).text("compression level"));
-        }
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button("Output archive…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("MLA archive", &["mla"])
-                    .set_file_name("archive.mla")
-                    .save_file()
-            {
-                self.create_output = Some(path);
-            }
-            if let Some(p) = &self.create_output {
-                ui.monospace(p.display().to_string());
-            }
-        });
-
-        ui.add_space(6.0);
         let can_create = !self.create_inputs.is_empty() && self.create_output.is_some();
         if ui
-            .add_enabled(can_create, egui::Button::new("Create archive"))
+            .add_enabled(
+                can_create,
+                egui::Button::new(format!("{ICON_LOCK} Create archive")),
+            )
             .clicked()
         {
             let opts = CreateOptions {
@@ -552,6 +353,514 @@ impl MlaGuiApp {
             });
         }
     }
+
+    fn security_banner(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("security").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| match self.mode {
+                Mode::Browse => {
+                    if let Some(p) = &self.archive_path {
+                        ui.label(format!("{ICON_FOLDER} {}", file_name_or(p, "archive")));
+                        ui.separator();
+                    }
+                    match self.archive_info {
+                        Some(info) => {
+                            if info.encryption {
+                                ui.colored_label(
+                                    egui::Color32::GREEN,
+                                    format!("{ICON_LOCK} Encrypted"),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::GRAY,
+                                    format!("{ICON_UNLOCK} Not encrypted"),
+                                );
+                            }
+                            ui.separator();
+                            match self.verification {
+                                Some(Verification::Verified { matched, supplied }) => {
+                                    ui.colored_label(
+                                        egui::Color32::GREEN,
+                                        format!(
+                                            "{ICON_CHECK} Signature verified ({matched}/{supplied})"
+                                        ),
+                                    );
+                                }
+                                _ => {
+                                    if info.signature {
+                                        ui.colored_label(
+                                            egui::Color32::YELLOW,
+                                            format!("{ICON_WARN} Signed \u{2013} not verified"),
+                                        );
+                                    } else {
+                                        ui.colored_label(egui::Color32::GRAY, "Not signed");
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            ui.weak("No archive open");
+                        }
+                    }
+                }
+                Mode::Create => {
+                    if self.create_enc_keys.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("{ICON_UNLOCK} Will NOT be encrypted"),
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::GREEN,
+                            format!(
+                                "{ICON_LOCK} Encrypted for {} recipient(s)",
+                                self.create_enc_keys.len()
+                            ),
+                        );
+                    }
+                    ui.separator();
+                    if self.create_sign_keys.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("{ICON_WARN} Will NOT be signed"),
+                        );
+                    } else {
+                        ui.colored_label(egui::Color32::GREEN, format!("{ICON_SIGN} Signed"));
+                    }
+                }
+            });
+            ui.add_space(3.0);
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if self.busy {
+                    ui.spinner();
+                }
+                ui.label(&self.status);
+            });
+            ui.add_space(2.0);
+        });
+    }
+
+    fn keys_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("keys")
+            .resizable(true)
+            .default_size(300.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                match self.mode {
+                    Mode::Browse => {
+                        ui.heading("Keys");
+                        multi_key_picker(
+                            ui,
+                            "Decryption keys (.mlapriv)",
+                            &["mlapriv"],
+                            &mut self.decryption_keys,
+                        );
+                        ui.add_space(6.0);
+                        multi_key_picker(
+                            ui,
+                            "Verification keys (.mlapub)",
+                            &["mlapub"],
+                            &mut self.verification_keys,
+                        );
+                        ui.small(
+                            "Leave verification empty to skip signature checking; \
+                             leave decryption empty for unencrypted archives.",
+                        );
+                    }
+                    Mode::Create => {
+                        ui.heading("Recipients & signing");
+                        multi_key_picker(
+                            ui,
+                            "Encrypt for (.mlapub)",
+                            &["mlapub"],
+                            &mut self.create_enc_keys,
+                        );
+                        if self.create_enc_keys.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "No recipient — archive will NOT be encrypted.",
+                            );
+                        }
+                        ui.add_space(6.0);
+                        multi_key_picker(
+                            ui,
+                            "Sign with (.mlapriv)",
+                            &["mlapriv"],
+                            &mut self.create_sign_keys,
+                        );
+                        if self.create_sign_keys.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "No signing key — author not authenticated.",
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.checkbox(&mut self.create_compress, "Compress");
+                        if self.create_compress {
+                            ui.add(
+                                egui::Slider::new(&mut self.create_level, 0..=11)
+                                    .text("compression level"),
+                            );
+                        }
+                    }
+                }
+            });
+    }
+
+    fn keygen_window(&mut self, ctx: &egui::Context) {
+        if !self.show_keygen {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Generate a key pair")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Creates <prefix>.mlapub (share this) and <prefix>.mlapriv (keep secret).",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Choose output prefix\u{2026}").clicked()
+                        && let Some(path) =
+                            rfd::FileDialog::new().set_file_name("mykey").save_file()
+                    {
+                        self.keygen_prefix = Some(path);
+                    }
+                    if let Some(p) = &self.keygen_prefix {
+                        ui.monospace(p.display().to_string());
+                    }
+                });
+                ui.add_space(8.0);
+                let can_gen = self.keygen_prefix.is_some();
+                if ui
+                    .add_enabled(can_gen, egui::Button::new("Generate key pair"))
+                    .clicked()
+                {
+                    let prefix = self.keygen_prefix.clone().unwrap();
+                    self.spawn_job(ctx, move || {
+                        JobResult::Keygen(ops::generate_keypair(&prefix).map_err(|e| e.to_string()))
+                    });
+                }
+            });
+        self.show_keygen = open;
+    }
+}
+
+// Central bodies.
+impl MlaGuiApp {
+    fn browse_body(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        if self.archive_path.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.heading("No archive open");
+                ui.label(
+                    "Use Open in the toolbar to browse a .mla archive, \
+                     or switch to New to create one.",
+                );
+            });
+            return;
+        }
+        if let Some(info) = self.archive_info {
+            if info.encryption && self.decryption_keys.is_empty() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!(
+                        "{ICON_WARN} Encrypted — add a decryption key in the Keys panel, \
+                         then List contents."
+                    ),
+                );
+            }
+            if info.signature && self.verification_keys.is_empty() {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!(
+                        "{ICON_WARN} Signed — add a verification key to authenticate contents."
+                    ),
+                );
+            }
+        }
+        if self.entries.is_empty() {
+            ui.add_space(6.0);
+            ui.label("Click \"List contents\" in the toolbar to read this archive.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Select all").clicked() {
+                self.selected = self.entries.iter().map(|m| m.id.clone()).collect();
+            }
+            if ui.button("Select none").clicked() {
+                self.selected.clear();
+            }
+            ui.label(format!(
+                "{} of {} selected",
+                self.selected.len(),
+                self.entries.len()
+            ));
+        });
+        ui.add_space(4.0);
+        if let Some(tree) = self.tree.as_ref() {
+            // Disjoint-field borrow: tree (read) + current_path/selected (write).
+            render_browse(ui, tree, &mut self.current_path, &mut self.selected);
+        }
+    }
+
+    fn create_body(&mut self, ui: &mut egui::Ui) {
+        self.handle_drops(ui);
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.colored_label(
+                egui::Color32::LIGHT_BLUE,
+                "Drop files or folders to add them",
+            );
+        }
+        if !self.dnd_available {
+            ui.weak(
+                "Drag-and-drop isn't available on Wayland \u{2013} use Add files / Add folder.",
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.label(format!("{} file(s) staged", self.create_inputs.len()));
+            if let Some(p) = &self.create_output {
+                ui.separator();
+                ui.monospace(format!("\u{2192} {}", p.display()));
+            }
+        });
+        ui.separator();
+        if self.create_inputs.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.heading("No files staged");
+                ui.label("Add files or a folder from the toolbar, or drop them here.");
+            });
+        } else {
+            render_create_inputs(ui, &mut self.create_inputs);
+        }
+    }
+
+    fn handle_drops(&mut self, ui: &mut egui::Ui) {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let Some(path) = file.path else { continue };
+            if path.is_dir() {
+                match ops::collect_dir_inputs(&path) {
+                    Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                    Err(e) => self.status = format!("Error: {e}"),
+                }
+            } else {
+                let name = file_name_or(&path, "entry");
+                self.create_inputs.push((path, name));
+            }
+        }
+    }
+}
+
+/// A node in the display tree built from the flat entry list. A node with
+/// children is a folder; `leaf` is `Some((raw id, size))` for a file. A node
+/// may be both (an archive with entries `a` and `a/b`): rendered as a folder
+/// whose own file is listed inside it.
+#[derive(Default)]
+struct TreeNode {
+    /// Child nodes keyed by path component, kept sorted for stable display.
+    children: BTreeMap<String, TreeNode>,
+    /// `Some((raw entry id, size))` when this node is itself a file.
+    leaf: Option<(String, u64)>,
+}
+
+/// The root of the display tree for one archive.
+type FileTree = TreeNode;
+
+/// Build a display tree from the flat entry list, splitting each entry's
+/// `path` on `/`.
+fn build_tree(entries: &[EntryMeta]) -> FileTree {
+    let mut root = TreeNode::default();
+    for meta in entries {
+        let mut parts = meta.path.split('/').filter(|p| !p.is_empty()).peekable();
+        if parts.peek().is_none() {
+            root.children.entry(meta.id.clone()).or_default().leaf =
+                Some((meta.id.clone(), meta.size));
+            continue;
+        }
+        let mut node = &mut root;
+        while let Some(part) = parts.next() {
+            node = node.children.entry(part.to_owned()).or_default();
+            if parts.peek().is_none() {
+                node.leaf = Some((meta.id.clone(), meta.size));
+            }
+        }
+    }
+    root
+}
+
+/// Follow `path` from `root`, returning the node at that folder if it exists.
+fn node_at_path<'a>(root: &'a FileTree, path: &[String]) -> Option<&'a TreeNode> {
+    let mut node = root;
+    for part in path {
+        node = node.children.get(part)?;
+    }
+    Some(node)
+}
+
+/// Collect every leaf id in `node`'s subtree (including `node`'s own leaf).
+fn collect_ids(node: &TreeNode, out: &mut Vec<String>) {
+    if let Some((id, _)) = &node.leaf {
+        out.push(id.clone());
+    }
+    for child in node.children.values() {
+        collect_ids(child, out);
+    }
+}
+
+/// Render the breadcrumb, an up row, and the current folder's contents as a
+/// three-column grid (Name / Size / Type). Double-clicking a folder descends;
+/// clicking a row toggles selection (a folder toggles all descendant ids).
+/// Kept a free function so `tree` (read) and `current_path`/`selected` (write)
+/// are disjoint borrows.
+fn render_browse(
+    ui: &mut egui::Ui,
+    tree: &FileTree,
+    current_path: &mut Vec<String>,
+    selected: &mut HashSet<String>,
+) {
+    ui.horizontal(|ui| {
+        if ui.button(ICON_HOME).clicked() {
+            current_path.clear();
+        }
+        let mut truncate_to: Option<usize> = None;
+        for (i, part) in current_path.iter().enumerate() {
+            ui.label("/");
+            if ui.button(part).clicked() {
+                truncate_to = Some(i + 1);
+            }
+        }
+        if let Some(n) = truncate_to {
+            current_path.truncate(n);
+        }
+    });
+    ui.separator();
+
+    let Some(node) = node_at_path(tree, current_path) else {
+        current_path.clear();
+        return;
+    };
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("entries")
+            .num_columns(3)
+            .striped(true)
+            .min_col_width(80.0)
+            .show(ui, |ui| {
+                ui.strong("Name");
+                ui.strong("Size");
+                ui.strong("Type");
+                ui.end_row();
+
+                if !current_path.is_empty() {
+                    if ui
+                        .selectable_label(false, format!("{ICON_UP} .."))
+                        .clicked()
+                    {
+                        current_path.pop();
+                    }
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                }
+
+                let mut navigate_into: Option<String> = None;
+
+                // Folders first.
+                for (name, child) in &node.children {
+                    if child.children.is_empty() {
+                        continue;
+                    }
+                    let mut ids = Vec::new();
+                    collect_ids(child, &mut ids);
+                    let total = ids.len();
+                    let sel = ids.iter().filter(|id| selected.contains(*id)).count();
+                    let all = total > 0 && sel == total;
+                    let resp = ui.selectable_label(all, format!("{ICON_FOLDER} {name}"));
+                    if resp.double_clicked() {
+                        navigate_into = Some(name.clone());
+                    } else if resp.clicked() {
+                        if all {
+                            for id in &ids {
+                                selected.remove(id);
+                            }
+                        } else {
+                            for id in &ids {
+                                selected.insert(id.clone());
+                            }
+                        }
+                    }
+                    ui.label(format!("{total} items"));
+                    ui.label("Folder");
+                    ui.end_row();
+                }
+                // Then files.
+                for (name, child) in &node.children {
+                    if !child.children.is_empty() {
+                        continue;
+                    }
+                    let Some((id, size)) = &child.leaf else {
+                        continue;
+                    };
+                    let checked = selected.contains(id);
+                    if ui
+                        .selectable_label(checked, format!("{ICON_FILE} {name}"))
+                        .clicked()
+                    {
+                        if checked {
+                            selected.remove(id);
+                        } else {
+                            selected.insert(id.clone());
+                        }
+                    }
+                    ui.label(format_size(*size));
+                    ui.label(format_type(name));
+                    ui.end_row();
+                }
+
+                if let Some(name) = navigate_into {
+                    current_path.push(name);
+                }
+            });
+    });
+}
+
+/// Render the staging list of `(source, entry-name)` inputs as an editable
+/// grid. Kept a free function so it borrows only `inputs`.
+fn render_create_inputs(ui: &mut egui::Ui, inputs: &mut Vec<(PathBuf, String)>) {
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("create_inputs")
+            .num_columns(3)
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("");
+                ui.strong("Name in archive");
+                ui.strong("Source");
+                ui.end_row();
+                let mut remove: Option<usize> = None;
+                for (i, (path, name)) in inputs.iter_mut().enumerate() {
+                    if ui.small_button("\u{2716}").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.add(egui::TextEdit::singleline(name).desired_width(220.0));
+                    ui.monospace(path.display().to_string());
+                    ui.end_row();
+                }
+                if let Some(i) = remove {
+                    inputs.remove(i);
+                }
+            });
+    });
 }
 
 fn verification_text(v: Verification) -> String {
@@ -578,6 +887,21 @@ fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut V
     });
     for p in slots.iter() {
         ui.monospace(format!("  {}", p.display()));
+    }
+}
+
+/// The final path component of `path`, or `fallback` if it has none.
+fn file_name_or(path: &std::path::Path, fallback: &str) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// A coarse "type" label for the Type column, from the file name's extension.
+fn format_type(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => format!("{} file", ext.to_uppercase()),
+        _ => "File".to_owned(),
     }
 }
 
