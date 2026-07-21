@@ -68,10 +68,17 @@ pub struct ArchiveInfo {
     pub signature: bool,
 }
 
-/// One listed archive entry: escaped identifier + decompressed size in bytes.
+/// One listed archive entry: raw escaped identifier (the extraction key), a
+/// path-shaped display string (for the file view), and the decompressed size.
 #[derive(Debug, Clone)]
 pub struct EntryMeta {
+    /// Raw escaped id. Path separators appear as `%2f`. This is the key used
+    /// by `extract`'s `selected` set — do not change its format.
     pub id: String,
+    /// Path-shaped display string with `/` separators, from
+    /// `EntryName::to_pathbuf_escaped_string()`; falls back to `id` for names
+    /// that are not valid relative paths.
+    pub path: String,
     pub size: u64,
 }
 
@@ -233,12 +240,16 @@ pub fn list_entries(
     let mut entries = Vec::with_capacity(names.len());
     for name in names {
         let id = name.raw_content_to_escaped_string();
+        let path = name
+            .to_pathbuf_escaped_string()
+            .unwrap_or_else(|_| id.clone());
         let entry = reader
             .get_entry(name)
             .map_err(mla_err)?
             .ok_or_else(|| CoreError::EntryMissing(id.clone()))?;
         entries.push(EntryMeta {
             id,
+            path,
             size: entry.get_size(),
         });
     }
