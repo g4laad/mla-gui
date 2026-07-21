@@ -59,6 +59,10 @@ pub struct MlaGuiApp {
     selected: HashSet<String>,
     extract_dir: Option<PathBuf>,
     verification: Option<Verification>,
+    /// True once the user has committed to opening the chosen archive by
+    /// clicking "Open" in the Open dialog — as opposed to merely selecting it.
+    /// The state bar and browse body reflect an archive only when this is set.
+    opened: bool,
 
     // Create state.
     create_inputs: Vec<(PathBuf, String)>,
@@ -269,6 +273,7 @@ impl MlaGuiApp {
                     self.current_path.clear();
                     self.selected.clear();
                     self.verification = None;
+                    self.opened = false;
                     self.spawn_job(ctx, move || {
                         JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
                     });
@@ -283,14 +288,14 @@ impl MlaGuiApp {
                 }
                 ui.add_space(6.0);
 
-                multi_key_picker(
+                let mut keys_changed = multi_key_picker(
                     ui,
                     "Decryption key (.mlapriv)",
                     &["mlapriv"],
                     &mut self.decryption_keys,
                 );
                 ui.add_space(4.0);
-                multi_key_picker(
+                keys_changed |= multi_key_picker(
                     ui,
                     "Verification key (.mlapub)",
                     &["mlapub"],
@@ -300,6 +305,21 @@ impl MlaGuiApp {
                     "Leave decryption empty for unencrypted archives; leave \
                      verification empty to skip signature checking.",
                 );
+                // A key was just added or cleared: re-list so the archive-state
+                // section below reflects the new decryption/verification result
+                // without waiting for the user to click "Open". Listing is the
+                // only op that computes `Verification`. Skip while a job is in
+                // flight or before an archive is chosen.
+                if keys_changed && self.archive_path.is_some() && !self.busy {
+                    let archive = self.archive_path.clone().unwrap();
+                    let dec = self.decryption_keys.clone();
+                    let ver = self.verification_keys.clone();
+                    self.spawn_job(ctx, move || {
+                        JobResult::List(
+                            ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
                 ui.add_space(8.0);
                 ui.separator();
 
@@ -364,12 +384,7 @@ impl MlaGuiApp {
                                 ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
                             )
                         });
-                    }
-                    let can_browse = !self.entries.is_empty();
-                    if ui
-                        .add_enabled(can_browse, egui::Button::new("Browse contents \u{203A}"))
-                        .clicked()
-                    {
+                        self.opened = true;
                         self.show_open = false;
                     }
                     if self.busy {
@@ -387,48 +402,52 @@ impl MlaGuiApp {
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| match self.mode {
                 Mode::Browse => {
-                    if let Some(p) = &self.archive_path {
-                        ui.label(format!("{ICON_FOLDER} {}", file_name_or(p, "archive")));
-                        ui.separator();
-                    }
-                    match self.archive_info {
-                        Some(info) => {
-                            if info.encryption {
-                                ui.colored_label(
-                                    egui::Color32::GREEN,
-                                    format!("{ICON_LOCK} Encrypted"),
-                                );
-                            } else {
-                                ui.colored_label(
-                                    egui::Color32::GRAY,
-                                    format!("{ICON_UNLOCK} Not encrypted"),
-                                );
-                            }
+                    if self.opened {
+                        if let Some(p) = &self.archive_path {
+                            ui.label(format!("{ICON_FOLDER} {}", file_name_or(p, "archive")));
                             ui.separator();
-                            match self.verification {
-                                Some(Verification::Verified { matched, supplied }) => {
+                        }
+                        match self.archive_info {
+                            Some(info) => {
+                                if info.encryption {
                                     ui.colored_label(
                                         egui::Color32::GREEN,
-                                        format!(
-                                            "{ICON_CHECK} Signature verified ({matched}/{supplied})"
-                                        ),
+                                        format!("{ICON_LOCK} Encrypted"),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::GRAY,
+                                        format!("{ICON_UNLOCK} Not encrypted"),
                                     );
                                 }
-                                _ => {
-                                    if info.signature {
+                                ui.separator();
+                                match self.verification {
+                                    Some(Verification::Verified { matched, supplied }) => {
                                         ui.colored_label(
-                                            egui::Color32::YELLOW,
-                                            format!("{ICON_WARN} Signed \u{2013} not verified"),
+                                            egui::Color32::GREEN,
+                                            format!(
+                                                "{ICON_CHECK} Signature verified ({matched}/{supplied})"
+                                            ),
                                         );
-                                    } else {
-                                        ui.colored_label(egui::Color32::GRAY, "Not signed");
+                                    }
+                                    _ => {
+                                        if info.signature {
+                                            ui.colored_label(
+                                                egui::Color32::YELLOW,
+                                                format!("{ICON_WARN} Signed \u{2013} not verified"),
+                                            );
+                                        } else {
+                                            ui.colored_label(egui::Color32::GRAY, "Not signed");
+                                        }
                                     }
                                 }
                             }
+                            None => {
+                                ui.weak("No archive open");
+                            }
                         }
-                        None => {
-                            ui.weak("No archive open");
-                        }
+                    } else {
+                        ui.weak("No archive open");
                     }
                 }
                 Mode::Create => {
@@ -518,7 +537,7 @@ impl MlaGuiApp {
 // Central bodies.
 impl MlaGuiApp {
     fn browse_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.archive_path.is_none() {
+        if !self.opened {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 ui.heading("No archive open");
@@ -949,7 +968,13 @@ fn verification_text(v: Verification) -> String {
     }
 }
 
-fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut Vec<PathBuf>) {
+fn multi_key_picker(
+    ui: &mut egui::Ui,
+    label: &str,
+    exts: &[&str],
+    slots: &mut Vec<PathBuf>,
+) -> bool {
+    let mut changed = false;
     ui.horizontal(|ui| {
         if ui.button(label).clicked()
             && let Some(paths) = rfd::FileDialog::new()
@@ -957,14 +982,17 @@ fn multi_key_picker(ui: &mut egui::Ui, label: &str, exts: &[&str], slots: &mut V
                 .pick_files()
         {
             slots.extend(paths);
+            changed = true;
         }
         if !slots.is_empty() && ui.small_button("clear").clicked() {
             slots.clear();
+            changed = true;
         }
     });
     for p in slots.iter() {
         ui.monospace(format!("  {}", p.display()));
     }
+    changed
 }
 
 /// The final path component of `path`, or `fallback` if it has none.
