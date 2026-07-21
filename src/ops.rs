@@ -664,4 +664,38 @@ mod tests {
             b"nested"
         );
     }
+
+    #[test]
+    fn list_entries_returns_display_path() {
+        with_large_stack(list_entries_returns_display_path_body);
+    }
+
+    fn list_entries_returns_display_path_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let root = d.join("photos");
+        fs::create_dir_all(root.join("2024/raw")).unwrap();
+        fs::write(root.join("a.txt"), b"top").unwrap();
+        fs::write(root.join("2024/raw/b.txt"), b"nested").unwrap();
+
+        let inputs = collect_dir_inputs(&root).unwrap();
+        let archive = d.join("tree.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs,
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 2);
+
+        let (entries, _) = list_entries(&archive, &[], &[]).unwrap();
+        let nested = entries
+            .iter()
+            .find(|e| e.path.ends_with("b.txt"))
+            .expect("nested entry present");
+        assert_eq!(nested.path, "photos/2024/raw/b.txt");
+        assert_eq!(nested.id, "photos%2f2024%2fraw%2fb.txt");
+        assert_eq!(nested.size, b"nested".len() as u64);
+    }
 }

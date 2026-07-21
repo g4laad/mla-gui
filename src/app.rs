@@ -936,3 +936,60 @@ fn join_paths(paths: &[PathBuf]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(path: &str, id: &str, size: u64) -> EntryMeta {
+        EntryMeta {
+            id: id.to_owned(),
+            path: path.to_owned(),
+            size,
+        }
+    }
+
+    #[test]
+    fn tree_build_nests_by_slash() {
+        let entries = vec![
+            meta("photos/a.txt", "photos%2fa.txt", 3),
+            meta("photos/2024/b.txt", "photos%2f2024%2fb.txt", 6),
+            meta("top.txt", "top.txt", 1),
+        ];
+        let tree = build_tree(&entries);
+        assert!(tree.children.contains_key("photos"));
+        assert!(tree.children.contains_key("top.txt"));
+        let photos = tree.children.get("photos").unwrap();
+        assert!(photos.children.contains_key("a.txt"));
+        assert!(photos.children.contains_key("2024"));
+        // Leaf carries the raw id, not the display component.
+        let a = photos.children.get("a.txt").unwrap();
+        assert_eq!(a.leaf.as_ref().unwrap().0, "photos%2fa.txt");
+    }
+
+    #[test]
+    fn tree_node_at_path_navigates() {
+        let entries = vec![meta("photos/2024/b.txt", "photos%2f2024%2fb.txt", 6)];
+        let tree = build_tree(&entries);
+        let node = node_at_path(&tree, &["photos".to_owned(), "2024".to_owned()]).unwrap();
+        assert!(node.children.contains_key("b.txt"));
+        assert!(node_at_path(&tree, &["nope".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn tree_collect_ids_gathers_descendants() {
+        let entries = vec![
+            meta("d/a.txt", "d%2fa.txt", 1),
+            meta("d/sub/b.txt", "d%2fsub%2fb.txt", 2),
+        ];
+        let tree = build_tree(&entries);
+        let d = tree.children.get("d").unwrap();
+        let mut ids = Vec::new();
+        collect_ids(d, &mut ids);
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["d%2fa.txt".to_owned(), "d%2fsub%2fb.txt".to_owned()]
+        );
+    }
+}
