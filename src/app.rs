@@ -713,11 +713,13 @@ impl MlaGuiApp {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Select all").clicked() {
-                self.selected = self.entries.iter().map(|m| m.id.clone()).collect();
-            }
-            if ui.button("Select none").clicked() {
-                self.selected.clear();
+            let mut all = all_selected(&self.selected, &self.entries);
+            if ui.checkbox(&mut all, "Select all").changed() {
+                if all {
+                    self.selected = self.entries.iter().map(|m| m.id.clone()).collect();
+                } else {
+                    self.selected.clear();
+                }
             }
             ui.label(format!(
                 "{} of {} selected",
@@ -939,6 +941,13 @@ fn collect_ids(node: &TreeNode, out: &mut Vec<String>) {
     for child in node.children.values() {
         collect_ids(child, out);
     }
+}
+
+/// True when there is at least one entry and every entry's id is selected.
+/// Drives the master select-all checkbox in `browse_body`: an empty
+/// selection or a partial selection reads as unchecked.
+fn all_selected(selected: &HashSet<String>, entries: &[EntryMeta]) -> bool {
+    !entries.is_empty() && entries.iter().all(|m| selected.contains(&m.id))
 }
 
 /// Add (`on == true`) or remove (`on == false`) every id in `ids` from the
@@ -1225,6 +1234,22 @@ mod tests {
         set_selected(&mut sel, &subtree, false);
         assert_eq!(sel.len(), 1);
         assert!(sel.contains("other.txt"));
+    }
+
+    #[test]
+    fn all_selected_reflects_full_selection() {
+        let entries = vec![meta("a.txt", "a.txt", 1), meta("b.txt", "b.txt", 2)];
+        let mut sel: HashSet<String> = HashSet::new();
+        // Empty selection is not "all".
+        assert!(!all_selected(&sel, &entries));
+        // Partial selection is not "all".
+        sel.insert("a.txt".to_owned());
+        assert!(!all_selected(&sel, &entries));
+        // Every entry selected is "all".
+        sel.insert("b.txt".to_owned());
+        assert!(all_selected(&sel, &entries));
+        // No entries is never "all".
+        assert!(!all_selected(&sel, &[]));
     }
 
     #[test]
