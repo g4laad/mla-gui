@@ -35,12 +35,50 @@ enum JobResult {
     Create(Result<usize, String>),
 }
 
+/// A file-dialog outcome produced off the UI thread and applied in `update`.
+enum DialogResult {
+    /// Open dialog: an archive to inspect.
+    Archive(PathBuf),
+    /// Keygen window: the output prefix.
+    KeygenPrefix(PathBuf),
+    /// Browse: the extraction output folder.
+    ExtractDir(PathBuf),
+    /// Create: files staged as inputs.
+    AddFiles(Vec<PathBuf>),
+    /// Create: a folder whose contents are staged as inputs.
+    AddFolder(PathBuf),
+    /// Create: the archive path to write, which also starts the create job.
+    SaveArchive(PathBuf),
+    /// Keys picked for one of the key slots.
+    Keys(KeySlot, Vec<PathBuf>),
+}
+
+/// Which key list a `DialogResult::Keys` payload extends.
+#[derive(Clone, Copy)]
+enum KeySlot {
+    Decryption,
+    Verification,
+    CreateEncrypt,
+    CreateSign,
+}
+
+/// What a `multi_key_picker` row did this frame.
+#[derive(PartialEq, Eq)]
+enum KeyPickerAction {
+    Idle,
+    /// The add button was clicked; the caller spawns the picker dialog.
+    Pick,
+    /// The clear button was clicked; the slot was emptied synchronously.
+    Cleared,
+}
+
 #[derive(Default)]
 pub struct MlaGuiApp {
     mode: Mode,
     status: String,
     busy: bool,
     rx: Option<Receiver<JobResult>>,
+    dialog_rx: Option<Receiver<Option<DialogResult>>>,
 
     /// Open-archive modal window visibility.
     show_open: bool,
@@ -183,12 +221,125 @@ impl MlaGuiApp {
             }
         }
     }
+
+    /// Run a native file dialog on a worker thread so the UI keeps painting
+    /// while it is open; the picked `DialogResult` is applied in `update`. At
+    /// most one dialog runs at a time — clicks while one is open are ignored.
+    fn spawn_dialog<F>(&mut self, ctx: &egui::Context, f: F)
+    where
+        F: FnOnce() -> Option<DialogResult> + Send + 'static,
+    {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = f();
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .expect("failed to spawn dialog thread");
+    }
+
+    /// Spawn a multi-select key picker for `slot`, filtered to `.{ext}` files.
+    fn spawn_key_dialog(&mut self, ctx: &egui::Context, slot: KeySlot, ext: &'static str) {
+        self.spawn_dialog(ctx, move || {
+            rfd::FileDialog::new()
+                .add_filter("MLA key", &[ext])
+                .pick_files()
+                .map(|paths| DialogResult::Keys(slot, paths))
+        });
+    }
+
+    fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.dialog_rx else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.dialog_rx = None;
+        let Some(result) = result else { return };
+        match result {
+            DialogResult::Archive(path) => {
+                self.archive_path = Some(path.clone());
+                self.archive_info = None;
+                self.entries.clear();
+                self.tree = None;
+                self.current_path.clear();
+                self.selected.clear();
+                self.verification = None;
+                self.opened = false;
+                self.spawn_job(ctx, move || {
+                    JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
+                });
+            }
+            DialogResult::KeygenPrefix(path) => {
+                self.keygen_prefix = Some(path);
+            }
+            DialogResult::ExtractDir(dir) => {
+                self.extract_dir = Some(dir);
+            }
+            DialogResult::AddFiles(paths) => {
+                for path in paths {
+                    let name = file_name_or(&path, "entry");
+                    self.create_inputs.push((path, name));
+                }
+            }
+            DialogResult::AddFolder(dir) => match ops::collect_dir_inputs(&dir) {
+                Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                Err(e) => self.status = format!("Error: {e}"),
+            },
+            DialogResult::SaveArchive(path) => {
+                self.create_output = Some(path.clone());
+                let opts = CreateOptions {
+                    output: path,
+                    inputs: self.create_inputs.clone(),
+                    encryption_keys: self.create_enc_keys.clone(),
+                    signing_keys: self.create_sign_keys.clone(),
+                    compression_level: if self.create_compress {
+                        Some(self.create_level)
+                    } else {
+                        None
+                    },
+                };
+                self.spawn_job(ctx, move || {
+                    JobResult::Create(ops::create(&opts).map_err(|e| e.to_string()))
+                });
+            }
+            DialogResult::Keys(slot, paths) => {
+                match slot {
+                    KeySlot::Decryption => self.decryption_keys.extend(paths),
+                    KeySlot::Verification => self.verification_keys.extend(paths),
+                    KeySlot::CreateEncrypt => self.create_enc_keys.extend(paths),
+                    KeySlot::CreateSign => self.create_sign_keys.extend(paths),
+                }
+                // Adding a decryption/verification key in the Open dialog must
+                // refresh the archive-state section, which only a List job
+                // computes. Skip while a job is in flight or before an archive
+                // is chosen.
+                if matches!(slot, KeySlot::Decryption | KeySlot::Verification)
+                    && self.archive_path.is_some()
+                    && !self.busy
+                {
+                    let archive = self.archive_path.clone().unwrap();
+                    let dec = self.decryption_keys.clone();
+                    let ver = self.verification_keys.clone();
+                    self.spawn_job(ctx, move || {
+                        JobResult::List(
+                            ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for MlaGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job();
+        self.poll_dialog(&ctx);
 
         self.menu_bar(ui);
         self.security_banner(ui);
@@ -255,20 +406,12 @@ impl MlaGuiApp {
                 if ui
                     .button(format!("{ICON_FOLDER} Choose archive (.mla)\u{2026}"))
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("MLA archive", &["mla"])
-                        .pick_file()
                 {
-                    self.archive_path = Some(path.clone());
-                    self.archive_info = None;
-                    self.entries.clear();
-                    self.tree = None;
-                    self.current_path.clear();
-                    self.selected.clear();
-                    self.verification = None;
-                    self.opened = false;
-                    self.spawn_job(ctx, move || {
-                        JobResult::Info(ops::read_archive_info(&path).map_err(|e| e.to_string()))
+                    self.spawn_dialog(ctx, || {
+                        rfd::FileDialog::new()
+                            .add_filter("MLA archive", &["mla"])
+                            .pick_file()
+                            .map(DialogResult::Archive)
                     });
                 }
                 match &self.archive_path {
@@ -281,28 +424,32 @@ impl MlaGuiApp {
                 }
                 ui.add_space(6.0);
 
-                let mut keys_changed = multi_key_picker(
-                    ui,
-                    "Decryption key (.mlapriv)",
-                    &["mlapriv"],
-                    &mut self.decryption_keys,
-                );
+                let mut keys_changed = false;
+                match multi_key_picker(ui, "Decryption key (.mlapriv)", &mut self.decryption_keys) {
+                    KeyPickerAction::Pick => {
+                        self.spawn_key_dialog(ctx, KeySlot::Decryption, "mlapriv")
+                    }
+                    KeyPickerAction::Cleared => keys_changed = true,
+                    KeyPickerAction::Idle => {}
+                }
                 ui.add_space(4.0);
-                keys_changed |= multi_key_picker(
-                    ui,
-                    "Verification key (.mlapub)",
-                    &["mlapub"],
-                    &mut self.verification_keys,
-                );
+                match multi_key_picker(ui, "Verification key (.mlapub)", &mut self.verification_keys)
+                {
+                    KeyPickerAction::Pick => {
+                        self.spawn_key_dialog(ctx, KeySlot::Verification, "mlapub")
+                    }
+                    KeyPickerAction::Cleared => keys_changed = true,
+                    KeyPickerAction::Idle => {}
+                }
                 ui.small(
                     "Leave decryption empty for unencrypted archives; leave \
                      verification empty to skip signature checking.",
                 );
-                // A key was just added or cleared: re-list so the archive-state
-                // section below reflects the new decryption/verification result
-                // without waiting for the user to click "Open". Listing is the
-                // only op that computes `Verification`. Skip while a job is in
-                // flight or before an archive is chosen.
+                // A key was just cleared: re-list so the archive-state section
+                // below reflects the new key set without waiting for "Open".
+                // (Adding a key re-lists from `poll_dialog` when the pick
+                // returns.) Listing is the only op that computes `Verification`.
+                // Skip while a job is in flight or before an archive is chosen.
                 if keys_changed && self.archive_path.is_some() && !self.busy {
                     let archive = self.archive_path.clone().unwrap();
                     let dec = self.decryption_keys.clone();
@@ -500,11 +647,13 @@ impl MlaGuiApp {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Choose output prefix\u{2026}").clicked()
-                        && let Some(path) =
-                            rfd::FileDialog::new().set_file_name("mykey").save_file()
-                    {
-                        self.keygen_prefix = Some(path);
+                    if ui.button("Choose output prefix\u{2026}").clicked() {
+                        self.spawn_dialog(ctx, || {
+                            rfd::FileDialog::new()
+                                .set_file_name("mykey")
+                                .save_file()
+                                .map(DialogResult::KeygenPrefix)
+                        });
                     }
                     if let Some(p) = &self.keygen_prefix {
                         ui.monospace(p.display().to_string());
@@ -576,10 +725,12 @@ impl MlaGuiApp {
                 self.entries.len()
             ));
             ui.separator();
-            if ui.button("Output folder\u{2026}").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                self.extract_dir = Some(dir);
+            if ui.button("Output folder\u{2026}").clicked() {
+                self.spawn_dialog(ctx, || {
+                    rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(DialogResult::ExtractDir)
+                });
             }
             let can_extract = self.extract_dir.is_some() && !self.entries.is_empty();
             let label = if self.selected.is_empty() {
@@ -614,21 +765,19 @@ impl MlaGuiApp {
 
     fn create_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Add files\u{2026}").clicked()
-                && let Some(paths) = rfd::FileDialog::new().pick_files()
-            {
-                for path in paths {
-                    let name = file_name_or(&path, "entry");
-                    self.create_inputs.push((path, name));
-                }
+            if ui.button("Add files\u{2026}").clicked() {
+                self.spawn_dialog(ctx, || {
+                    rfd::FileDialog::new()
+                        .pick_files()
+                        .map(DialogResult::AddFiles)
+                });
             }
-            if ui.button("Add folder\u{2026}").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                match ops::collect_dir_inputs(&dir) {
-                    Ok(mut inputs) => self.create_inputs.append(&mut inputs),
-                    Err(e) => self.status = format!("Error: {e}"),
-                }
+            if ui.button("Add folder\u{2026}").clicked() {
+                self.spawn_dialog(ctx, || {
+                    rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(DialogResult::AddFolder)
+                });
             }
             if ui.button("Clear").clicked() {
                 self.create_inputs.clear();
@@ -641,25 +790,13 @@ impl MlaGuiApp {
                     egui::Button::new(format!("{ICON_LOCK} Save as\u{2026}")),
                 )
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("MLA archive", &["mla"])
-                    .set_file_name("archive.mla")
-                    .save_file()
             {
-                self.create_output = Some(path.clone());
-                let opts = CreateOptions {
-                    output: path,
-                    inputs: self.create_inputs.clone(),
-                    encryption_keys: self.create_enc_keys.clone(),
-                    signing_keys: self.create_sign_keys.clone(),
-                    compression_level: if self.create_compress {
-                        Some(self.create_level)
-                    } else {
-                        None
-                    },
-                };
-                self.spawn_job(ctx, move || {
-                    JobResult::Create(ops::create(&opts).map_err(|e| e.to_string()))
+                self.spawn_dialog(ctx, || {
+                    rfd::FileDialog::new()
+                        .add_filter("MLA archive", &["mla"])
+                        .set_file_name("archive.mla")
+                        .save_file()
+                        .map(DialogResult::SaveArchive)
                 });
             }
         });
@@ -667,12 +804,11 @@ impl MlaGuiApp {
         egui::CollapsingHeader::new(format!("{ICON_KEY} Encryption & signing"))
             .default_open(false)
             .show(ui, |ui| {
-                multi_key_picker(
-                    ui,
-                    "Encrypt for (.mlapub)",
-                    &["mlapub"],
-                    &mut self.create_enc_keys,
-                );
+                if multi_key_picker(ui, "Encrypt for (.mlapub)", &mut self.create_enc_keys)
+                    == KeyPickerAction::Pick
+                {
+                    self.spawn_key_dialog(ctx, KeySlot::CreateEncrypt, "mlapub");
+                }
                 if self.create_enc_keys.is_empty() {
                     ui.colored_label(
                         egui::Color32::YELLOW,
@@ -680,12 +816,11 @@ impl MlaGuiApp {
                     );
                 }
                 ui.add_space(6.0);
-                multi_key_picker(
-                    ui,
-                    "Sign with (.mlapriv)",
-                    &["mlapriv"],
-                    &mut self.create_sign_keys,
-                );
+                if multi_key_picker(ui, "Sign with (.mlapriv)", &mut self.create_sign_keys)
+                    == KeyPickerAction::Pick
+                {
+                    self.spawn_key_dialog(ctx, KeySlot::CreateSign, "mlapriv");
+                }
                 if self.create_sign_keys.is_empty() {
                     ui.colored_label(
                         egui::Color32::YELLOW,
@@ -960,31 +1095,21 @@ fn verification_text(v: Verification) -> String {
     }
 }
 
-fn multi_key_picker(
-    ui: &mut egui::Ui,
-    label: &str,
-    exts: &[&str],
-    slots: &mut Vec<PathBuf>,
-) -> bool {
-    let mut changed = false;
+fn multi_key_picker(ui: &mut egui::Ui, label: &str, slots: &mut Vec<PathBuf>) -> KeyPickerAction {
+    let mut action = KeyPickerAction::Idle;
     ui.horizontal(|ui| {
-        if ui.button(label).clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("MLA key", exts)
-                .pick_files()
-        {
-            slots.extend(paths);
-            changed = true;
+        if ui.button(label).clicked() {
+            action = KeyPickerAction::Pick;
         }
         if !slots.is_empty() && ui.small_button("clear").clicked() {
             slots.clear();
-            changed = true;
+            action = KeyPickerAction::Cleared;
         }
     });
     for p in slots.iter() {
         ui.monospace(format!("  {}", p.display()));
     }
-    changed
+    action
 }
 
 /// The final path component of `path`, or `fallback` if it has none.
