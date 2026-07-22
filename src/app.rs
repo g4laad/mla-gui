@@ -173,9 +173,19 @@ impl MlaGuiApp {
             JobResult::Create(Ok(n)) => {
                 self.status = format!("Created archive with {n} entries");
             }
+            JobResult::List(Err(e)) => {
+                // The archive can no longer be listed with the current keys
+                // (e.g. the decryption key was removed from an encrypted
+                // archive), so the last successful signature-verification
+                // result is stale. Clear it so the Open dialog's "Archive
+                // state" section reacts to the current key set instead of
+                // showing the previous result.
+                self.verification = None;
+                self.pending_open = false;
+                self.status = format!("Error: {e}");
+            }
             JobResult::Keygen(Err(e))
             | JobResult::Info(Err(e))
-            | JobResult::List(Err(e))
             | JobResult::Extract(Err(e))
             | JobResult::Create(Err(e)) => {
                 self.pending_open = false;
@@ -1106,5 +1116,41 @@ mod tests {
             ids,
             vec!["d%2fa.txt".to_owned(), "d%2fsub%2fb.txt".to_owned()]
         );
+    }
+
+    #[test]
+    fn failed_list_clears_stale_verification() {
+        // A prior successful listing left a verification result on the app.
+        let mut app = MlaGuiApp::default();
+        app.verification = Some(Verification::Verified {
+            matched: 1,
+            supplied: 1,
+        });
+        // Removing the decryption key makes an encrypted archive unlistable;
+        // the worker reports an error. The stale verification must be cleared
+        // so the Open dialog no longer shows the old result.
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::List(Err("no decryption key".to_owned())))
+            .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert!(app.verification.is_none());
+        assert!(!app.pending_open);
+    }
+
+    #[test]
+    fn successful_list_sets_verification() {
+        // The success path must still populate verification and entries.
+        let mut app = MlaGuiApp::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::List(Ok((
+            vec![meta("a.txt", "a.txt", 1)],
+            Verification::NotRequested,
+        ))))
+        .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert_eq!(app.verification, Some(Verification::NotRequested));
+        assert!(!app.entries.is_empty());
     }
 }
