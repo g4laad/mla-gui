@@ -63,6 +63,11 @@ pub struct MlaGuiApp {
     /// clicking "Open" in the Open dialog — as opposed to merely selecting it.
     /// The state bar and browse body reflect an archive only when this is set.
     opened: bool,
+    /// True while a List job launched by clicking "Open" is in flight. On
+    /// success it promotes to `opened`; on failure it is cleared and `opened`
+    /// stays false. Distinguishes a committed-open list from the dialog's
+    /// key-change auto-refresh (which never sets this).
+    pending_open: bool,
 
     // Create state.
     create_inputs: Vec<(PathBuf, String)>,
@@ -152,6 +157,11 @@ impl MlaGuiApp {
                 self.tree = Some(build_tree(&names));
                 self.current_path.clear();
                 self.entries = names;
+                if self.pending_open {
+                    self.opened = true;
+                    self.show_open = false;
+                    self.pending_open = false;
+                }
             }
             JobResult::Extract(Ok((n, verification))) => {
                 self.status = format!(
@@ -168,6 +178,7 @@ impl MlaGuiApp {
             | JobResult::List(Err(e))
             | JobResult::Extract(Err(e))
             | JobResult::Create(Err(e)) => {
+                self.pending_open = false;
                 self.status = format!("Error: {e}");
             }
         }
@@ -384,8 +395,7 @@ impl MlaGuiApp {
                                 ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
                             )
                         });
-                        self.opened = true;
-                        self.show_open = false;
+                        self.pending_open = true;
                     }
                     if self.busy {
                         ui.spinner();
