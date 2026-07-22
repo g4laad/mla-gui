@@ -86,23 +86,13 @@ pub struct MlaGuiApp {
 }
 
 impl MlaGuiApp {
-    /// Build the app, restoring persisted *settings* (key paths, extract dir,
-    /// compression prefs) when the `persistence` feature is active. Never the
-    /// archive path, entry list, or selection.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let storage = cc.storage;
-        let get = |key: &str| storage.and_then(|s| s.get_string(key));
+    /// Build the app. Nothing is persisted across runs: key paths, the
+    /// extract dir, the archive, entry list, and selection all start empty.
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             status: "Ready".to_owned(),
-            decryption_keys: split_paths(get("open.decryption_keys")),
-            verification_keys: split_paths(get("open.verification_keys")),
-            extract_dir: get("open.extract_dir").map(PathBuf::from),
-            create_enc_keys: split_paths(get("create.enc_keys")),
-            create_sign_keys: split_paths(get("create.sign_keys")),
-            create_compress: get("create.compress").map(|s| s == "true").unwrap_or(true),
-            create_level: get("create.level")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(5),
+            create_compress: true,
+            create_level: 5,
             dnd_available: std::env::var_os("WAYLAND_DISPLAY").is_none(),
             ..Default::default()
         }
@@ -211,24 +201,6 @@ impl eframe::App for MlaGuiApp {
         });
         self.keygen_window(&ctx);
         self.open_dialog(&ctx);
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // Persist convenience *settings* only. Key paths round-trip
-        // UTF-8-lossy via `display()`; acceptable for a path cache — these are
-        // paths, never key material.
-        storage.set_string("open.decryption_keys", join_paths(&self.decryption_keys));
-        storage.set_string(
-            "open.verification_keys",
-            join_paths(&self.verification_keys),
-        );
-        if let Some(dir) = &self.extract_dir {
-            storage.set_string("open.extract_dir", dir.display().to_string());
-        }
-        storage.set_string("create.enc_keys", join_paths(&self.create_enc_keys));
-        storage.set_string("create.sign_keys", join_paths(&self.create_sign_keys));
-        storage.set_string("create.compress", self.create_compress.to_string());
-        storage.set_string("create.level", self.create_level.to_string());
     }
 }
 
@@ -1044,22 +1016,6 @@ fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
-}
-
-/// Restore a persisted `\n`-joined path list. Paths round-trip UTF-8-lossy,
-/// acceptable for a convenience cache (these are paths, not secrets).
-fn split_paths(s: Option<String>) -> Vec<PathBuf> {
-    s.map(|s| s.lines().map(PathBuf::from).collect())
-        .unwrap_or_default()
-}
-
-/// Serialize a path list as `\n`-joined UTF-8-lossy strings for persistence.
-fn join_paths(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]
