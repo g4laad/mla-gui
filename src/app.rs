@@ -941,9 +941,24 @@ fn collect_ids(node: &TreeNode, out: &mut Vec<String>) {
     }
 }
 
+/// Add (`on == true`) or remove (`on == false`) every id in `ids` from the
+/// selection set. Used by folder checkboxes to toggle a whole subtree and by
+/// file checkboxes for a single entry.
+fn set_selected(selected: &mut HashSet<String>, ids: &[String], on: bool) {
+    for id in ids {
+        if on {
+            selected.insert(id.clone());
+        } else {
+            selected.remove(id);
+        }
+    }
+}
+
 /// Render the breadcrumb, an up row, and the current folder's contents as a
-/// three-column grid (Name / Size / Type). Double-clicking a folder descends;
-/// clicking a row toggles selection (a folder toggles all descendant ids).
+/// three-column grid (Name / Size / Type). Each row has a checkbox that selects
+/// the entry (a folder's checkbox toggles its whole subtree); double-clicking a
+/// folder's name descends into it. Selection and navigation are separate
+/// controls, so opening a folder never changes the selection.
 /// Kept a free function so `tree` (read) and `current_path`/`selected` (write)
 /// are disjoint borrows.
 fn render_browse(
@@ -999,7 +1014,10 @@ fn render_browse(
 
                 let mut navigate_into: Option<String> = None;
 
-                // Folders first.
+                // Folders first: a checkbox selects the whole subtree; the name
+                // label navigates into the folder on double-click. Selection and
+                // navigation are separate controls so opening a folder never
+                // changes the selection.
                 for (name, child) in &node.children {
                     if child.children.is_empty() {
                         continue;
@@ -1009,25 +1027,24 @@ fn render_browse(
                     let total = ids.len();
                     let sel = ids.iter().filter(|id| selected.contains(*id)).count();
                     let all = total > 0 && sel == total;
-                    let resp = ui.selectable_label(all, format!("{ICON_FOLDER} {name}"));
-                    if resp.double_clicked() {
-                        navigate_into = Some(name.clone());
-                    } else if resp.clicked() {
-                        if all {
-                            for id in &ids {
-                                selected.remove(id);
-                            }
-                        } else {
-                            for id in &ids {
-                                selected.insert(id.clone());
-                            }
+                    ui.horizontal(|ui| {
+                        let mut checked = all;
+                        if ui.checkbox(&mut checked, "").changed() {
+                            set_selected(selected, &ids, checked);
                         }
-                    }
+                        let label = ui.add(
+                            egui::Label::new(format!("{ICON_FOLDER} {name}"))
+                                .sense(egui::Sense::click()),
+                        );
+                        if label.double_clicked() {
+                            navigate_into = Some(name.clone());
+                        }
+                    });
                     ui.label(format!("{total} items"));
                     ui.label("Folder");
                     ui.end_row();
                 }
-                // Then files.
+                // Then files: a checkbox selects the single entry.
                 for (name, child) in &node.children {
                     if !child.children.is_empty() {
                         continue;
@@ -1035,17 +1052,13 @@ fn render_browse(
                     let Some((id, size)) = &child.leaf else {
                         continue;
                     };
-                    let checked = selected.contains(id);
-                    if ui
-                        .selectable_label(checked, format!("{ICON_FILE} {name}"))
-                        .clicked()
-                    {
-                        if checked {
-                            selected.remove(id);
-                        } else {
-                            selected.insert(id.clone());
+                    ui.horizontal(|ui| {
+                        let mut checked = selected.contains(id);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            set_selected(selected, std::slice::from_ref(id), checked);
                         }
-                    }
+                        ui.label(format!("{ICON_FILE} {name}"));
+                    });
                     ui.label(format_size(*size));
                     ui.label(format_type(name));
                     ui.end_row();
@@ -1197,6 +1210,21 @@ mod tests {
             ids,
             vec!["d%2fa.txt".to_owned(), "d%2fsub%2fb.txt".to_owned()]
         );
+    }
+
+    #[test]
+    fn set_selected_adds_and_removes_ids() {
+        let mut sel: HashSet<String> = HashSet::new();
+        let subtree = vec!["d%2fa.txt".to_owned(), "d%2fsub%2fb.txt".to_owned()];
+        // Selecting a whole subtree adds every id.
+        set_selected(&mut sel, &subtree, true);
+        assert!(sel.contains("d%2fa.txt"));
+        assert!(sel.contains("d%2fsub%2fb.txt"));
+        // Deselecting removes them again without touching unrelated ids.
+        sel.insert("other.txt".to_owned());
+        set_selected(&mut sel, &subtree, false);
+        assert_eq!(sel.len(), 1);
+        assert!(sel.contains("other.txt"));
     }
 
     #[test]
