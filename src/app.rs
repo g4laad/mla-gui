@@ -109,6 +109,15 @@ pub struct MlaGuiApp {
 
     // Create state.
     create_inputs: Vec<(PathBuf, String)>,
+    /// Display tree over `create_inputs`, rebuilt on every mutation of it
+    /// (add files/folder, drop, remove selected, clear). Leaf ids are the
+    /// stringified index into `create_inputs` (the selection key); sizes come
+    /// from each source file's metadata read at rebuild time (0 if unreadable).
+    create_tree: Option<FileTree>,
+    /// Current folder inside the staging tree, as display path components.
+    create_current_path: Vec<String>,
+    /// Selected staging entries, keyed by the stringified `create_inputs` index.
+    create_selected: HashSet<String>,
     create_output: Option<PathBuf>,
     create_enc_keys: Vec<PathBuf>,
     create_sign_keys: Vec<PathBuf>,
@@ -284,9 +293,13 @@ impl MlaGuiApp {
                     let name = file_name_or(&path, "entry");
                     self.create_inputs.push((path, name));
                 }
+                self.rebuild_create_tree();
             }
             DialogResult::AddFolder(dir) => match ops::collect_dir_inputs(&dir) {
-                Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                Ok(mut inputs) => {
+                    self.create_inputs.append(&mut inputs);
+                    self.rebuild_create_tree();
+                }
                 Err(e) => self.status = format!("Error: {e}"),
             },
             DialogResult::SaveArchive(path) => {
@@ -783,6 +796,35 @@ impl MlaGuiApp {
             }
             if ui.button("Clear").clicked() {
                 self.create_inputs.clear();
+                self.create_current_path.clear();
+                self.rebuild_create_tree();
+            }
+            ui.separator();
+            let mut all = !self.create_inputs.is_empty()
+                && (0..self.create_inputs.len())
+                    .all(|i| self.create_selected.contains(&i.to_string()));
+            if ui.checkbox(&mut all, "Select all").changed() {
+                if all {
+                    self.create_selected = (0..self.create_inputs.len())
+                        .map(|i| i.to_string())
+                        .collect();
+                } else {
+                    self.create_selected.clear();
+                }
+            }
+            ui.label(format!(
+                "{} of {} selected",
+                self.create_selected.len(),
+                self.create_inputs.len()
+            ));
+            if ui
+                .add_enabled(
+                    !self.create_selected.is_empty(),
+                    egui::Button::new("Remove selected"),
+                )
+                .clicked()
+            {
+                self.remove_selected_inputs();
             }
             ui.separator();
             let can_save = !self.create_inputs.is_empty();
@@ -865,24 +907,80 @@ impl MlaGuiApp {
                 ui.heading("No files staged");
                 ui.label("Add files or a folder above, or drop them here.");
             });
-        } else {
-            render_create_inputs(ui, &mut self.create_inputs);
+        } else if let Some(tree) = self.create_tree.as_ref() {
+            render_browse(
+                ui,
+                tree,
+                &mut self.create_current_path,
+                &mut self.create_selected,
+            );
         }
+    }
+
+    /// Rebuild `create_tree` from the current `create_inputs` and clear the
+    /// staging selection. Call after every mutation of `create_inputs`
+    /// (add files/folder, drop, remove selected, clear). Leaf ids are the
+    /// stringified index into `create_inputs` (the selection key used by
+    /// `render_browse`'s checkboxes); sizes come from each source file's
+    /// metadata (0 when the file can't be read).
+    fn rebuild_create_tree(&mut self) {
+        let metas: Vec<EntryMeta> = self
+            .create_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (src, name))| EntryMeta {
+                id: i.to_string(),
+                path: name.clone(),
+                size: std::fs::metadata(src).map(|m| m.len()).unwrap_or(0),
+            })
+            .collect();
+        self.create_tree = if metas.is_empty() {
+            None
+        } else {
+            Some(build_tree(&metas))
+        };
+        self.create_selected.clear();
+    }
+
+    /// Remove every staging entry whose stringified index is in
+    /// `create_selected`, then rebuild the tree (which also clears the
+    /// selection). Indices are removed high-first so earlier removals do not
+    /// shift the indices still to be removed.
+    fn remove_selected_inputs(&mut self) {
+        let mut idxs: Vec<usize> = self
+            .create_selected
+            .iter()
+            .filter_map(|s| s.parse::<usize>().ok())
+            .filter(|&i| i < self.create_inputs.len())
+            .collect();
+        idxs.sort_unstable_by(|a, b| b.cmp(a));
+        for i in idxs {
+            self.create_inputs.remove(i);
+        }
+        self.rebuild_create_tree();
     }
 
     fn handle_drops(&mut self, ui: &mut egui::Ui) {
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+        let mut changed = false;
         for file in dropped {
             let Some(path) = file.path else { continue };
             if path.is_dir() {
                 match ops::collect_dir_inputs(&path) {
-                    Ok(mut inputs) => self.create_inputs.append(&mut inputs),
+                    Ok(mut inputs) => {
+                        self.create_inputs.append(&mut inputs);
+                        changed = true;
+                    }
                     Err(e) => self.status = format!("Error: {e}"),
                 }
             } else {
                 let name = file_name_or(&path, "entry");
                 self.create_inputs.push((path, name));
+                changed = true;
             }
+        }
+        if changed {
+            self.rebuild_create_tree();
         }
     }
 }
@@ -1086,34 +1184,6 @@ fn render_browse(
     });
 }
 
-/// Render the staging list of `(source, entry-name)` inputs as an editable
-/// grid. Kept a free function so it borrows only `inputs`.
-fn render_create_inputs(ui: &mut egui::Ui, inputs: &mut Vec<(PathBuf, String)>) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("create_inputs")
-            .num_columns(3)
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("");
-                ui.strong("Name in archive");
-                ui.strong("Source");
-                ui.end_row();
-                let mut remove: Option<usize> = None;
-                for (i, (path, name)) in inputs.iter_mut().enumerate() {
-                    if ui.small_button("\u{2716}").clicked() {
-                        remove = Some(i);
-                    }
-                    ui.add(egui::TextEdit::singleline(name).desired_width(220.0));
-                    ui.monospace(path.display().to_string());
-                    ui.end_row();
-                }
-                if let Some(i) = remove {
-                    inputs.remove(i);
-                }
-            });
-    });
-}
-
 fn verification_text(v: Verification) -> String {
     match v {
         Verification::NotRequested => "signature not verified".to_owned(),
@@ -1292,5 +1362,52 @@ mod tests {
         app.poll_job();
         assert_eq!(app.verification, Some(Verification::NotRequested));
         assert!(!app.entries.is_empty());
+    }
+
+    #[test]
+    fn create_tree_nests_by_entry_name() {
+        // Staged inputs whose entry names encode a folder structure build the
+        // same kind of display tree the Browse view uses. Leaf ids are the
+        // stringified create_inputs index (the selection key), never shown.
+        let mut app = MlaGuiApp::default();
+        app.create_inputs = vec![
+            (
+                PathBuf::from("/nonexistent/a.txt"),
+                "photos/a.txt".to_owned(),
+            ),
+            (PathBuf::from("/nonexistent/top.txt"), "top.txt".to_owned()),
+        ];
+        app.rebuild_create_tree();
+        let tree = app.create_tree.as_ref().expect("tree built");
+        assert!(tree.children.contains_key("photos"));
+        assert!(tree.children.contains_key("top.txt"));
+        let photos = tree.children.get("photos").unwrap();
+        let a = photos.children.get("a.txt").unwrap();
+        assert_eq!(a.leaf.as_ref().unwrap().0, "0"); // id = index into create_inputs
+        let top = tree.children.get("top.txt").unwrap();
+        assert_eq!(top.leaf.as_ref().unwrap().0, "1");
+        // Rebuilding always clears the staging selection.
+        assert!(app.create_selected.is_empty());
+    }
+
+    #[test]
+    fn remove_selected_inputs_drops_chosen_entries() {
+        let mut app = MlaGuiApp::default();
+        app.create_inputs = vec![
+            (PathBuf::from("/nonexistent/a.txt"), "a.txt".to_owned()),
+            (PathBuf::from("/nonexistent/b.txt"), "b.txt".to_owned()),
+            (PathBuf::from("/nonexistent/c.txt"), "c.txt".to_owned()),
+        ];
+        // Select the first and third staged entries (ids "0" and "2").
+        app.create_selected = ["0".to_owned(), "2".to_owned()].into_iter().collect();
+        app.remove_selected_inputs();
+        // Only "b.txt" remains, and the selection was cleared.
+        assert_eq!(app.create_inputs.len(), 1);
+        assert_eq!(app.create_inputs[0].1, "b.txt");
+        assert!(app.create_selected.is_empty());
+        // The tree was rebuilt against the surviving entry.
+        let tree = app.create_tree.as_ref().expect("tree rebuilt");
+        assert!(tree.children.contains_key("b.txt"));
+        assert_eq!(tree.children.len(), 1);
     }
 }
