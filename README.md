@@ -7,18 +7,23 @@ no web view, no bundled runtime.
 
 ## Features
 
-- **Create** archives from files, with optional per-recipient encryption
-  (`.mlapub` keys), signing (`.mlapriv` keys), and Brotli compression
-  (levels 0–11).
-- **Inspect** an archive's encryption and signature flags without any key.
-- **List** entries (lossless, escaped identifiers).
+- **Open & browse** an archive in a file-manager view: a breadcrumb tree of its
+  entries (`Name` / `Size` / `Type`), navigable by double-clicking folders.
+- **Inspect** an archive's encryption and signature flags without any key, and
+  see signature-verification results once verification keys are supplied.
 - **Extract** selected entries — or all — to a directory, with path-traversal
   protection (absolute paths, `..`, and symlink escapes are refused).
+- **Create** archives from staged files and folders, with optional
+  per-recipient encryption (`.mlapub` keys), signing (`.mlapriv` keys), and
+  Brotli compression (levels 0–11). Drag-and-drop staging where the platform
+  delivers it (see the Wayland note below).
 - **Keygen** — generate an MLA keypair (`<prefix>.mlapub` / `<prefix>.mlapriv`);
   the private key is written `0o600` on Unix.
 
-Operations run on a background thread with an `mpsc` result channel, so the UI
-never blocks.
+Everything lives in one window. The **File** menu drives the three entry points
+(Open / Create / Generate keys); Open and Generate keys are modal windows, while
+Browse and Create are full-window workspaces. Operations run on a background
+thread with an `mpsc` result channel, so the UI never blocks.
 
 ## Install
 
@@ -37,15 +42,23 @@ Requires a stable Rust toolchain (edition 2024).
 cargo run --release
 ```
 
+On Linux, `eframe`/`winit` needs the usual XCB/xkbcommon development headers
+(see the CI workflow for the exact package list). Drag-and-drop staging is
+disabled under the Wayland winit backend, which delivers no file-drop events;
+use the **Add files…** / **Add folder…** buttons there instead.
+
 ## Architecture
 
 - `src/ops.rs` — UI-free, unit-tested core wrapping the `mla` crate. All archive
-  logic lives here; errors surface as human-readable `CoreError` strings.
-- `src/app.rs` — thin `egui` shell (tabs for create / open / keygen) that drives
-  `ops` on a background job.
+  logic (keygen, info, list, extract, create, path-safe joins) lives here;
+  errors surface as human-readable `CoreError` strings.
+- `src/app.rs` — thin `egui` shell: a single-window archive manager with a
+  **File** menu and two workspaces (`Mode::Browse`, `Mode::Create`). It drives
+  `ops` on a background job via an `mpsc` channel and builds a display tree over
+  the flat entry list (`render_browse`, reused by both workspaces).
 - `src/main.rs` — `eframe` entry point.
 
-Run the core tests with:
+Run the tests (core `ops` plus `app` tree/formatting helpers) with:
 
 ```sh
 cargo test
