@@ -965,9 +965,10 @@ fn set_selected(selected: &mut HashSet<String>, ids: &[String], on: bool) {
 
 /// Render the breadcrumb, an up row, and the current folder's contents as a
 /// three-column grid (Name / Size / Type). Each row has a checkbox that selects
-/// the entry (a folder's checkbox toggles its whole subtree); double-clicking a
-/// folder's name descends into it. Selection and navigation are separate
-/// controls, so opening a folder never changes the selection.
+/// the entry (a folder's checkbox toggles its whole subtree); a folder's name
+/// is a button that descends into it on a double-click. Selection and
+/// navigation are separate controls, so opening a folder never changes the
+/// selection.
 /// Kept a free function so `tree` (read) and `current_path`/`selected` (write)
 /// are disjoint borrows.
 fn render_browse(
@@ -1041,11 +1042,16 @@ fn render_browse(
                         if ui.checkbox(&mut checked, "").changed() {
                             set_selected(selected, &ids, checked);
                         }
-                        let label = ui.add(
-                            egui::Label::new(format!("{ICON_FOLDER} {name}"))
-                                .sense(egui::Sense::click()),
-                        );
-                        if label.double_clicked() {
+                        // The folder name is a button so it clearly reads as
+                        // clickable: it highlights on hover and shows a
+                        // pointing-hand cursor. A double-click descends into the
+                        // folder (unchanged behavior). Selection stays on the
+                        // checkbox above, so navigating never changes `selected`.
+                        if ui
+                            .add(egui::Button::new(format!("{ICON_FOLDER} {name}")))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .double_clicked()
+                        {
                             navigate_into = Some(name.clone());
                         }
                     });
