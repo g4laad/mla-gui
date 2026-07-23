@@ -932,6 +932,7 @@ impl MlaGuiApp {
                 id: i.to_string(),
                 path: name.clone(),
                 size: std::fs::metadata(src).map(|m| m.len()).unwrap_or(0),
+                hash: None,
             })
             .collect();
         self.create_tree = if metas.is_empty() {
@@ -993,8 +994,8 @@ impl MlaGuiApp {
 struct TreeNode {
     /// Child nodes keyed by path component, kept sorted for stable display.
     children: BTreeMap<String, TreeNode>,
-    /// `Some((raw entry id, size))` when this node is itself a file.
-    leaf: Option<(String, u64)>,
+    /// `Some((raw entry id, size, recorded SHA-256))` when this node is a file.
+    leaf: Option<(String, u64, Option<[u8; 32]>)>,
 }
 
 /// The root of the display tree for one archive.
@@ -1008,14 +1009,14 @@ fn build_tree(entries: &[EntryMeta]) -> FileTree {
         let mut parts = meta.path.split('/').filter(|p| !p.is_empty()).peekable();
         if parts.peek().is_none() {
             root.children.entry(meta.id.clone()).or_default().leaf =
-                Some((meta.id.clone(), meta.size));
+                Some((meta.id.clone(), meta.size, meta.hash));
             continue;
         }
         let mut node = &mut root;
         while let Some(part) = parts.next() {
             node = node.children.entry(part.to_owned()).or_default();
             if parts.peek().is_none() {
-                node.leaf = Some((meta.id.clone(), meta.size));
+                node.leaf = Some((meta.id.clone(), meta.size, meta.hash));
             }
         }
     }
@@ -1033,7 +1034,7 @@ fn node_at_path<'a>(root: &'a FileTree, path: &[String]) -> Option<&'a TreeNode>
 
 /// Collect every leaf id in `node`'s subtree (including `node`'s own leaf).
 fn collect_ids(node: &TreeNode, out: &mut Vec<String>) {
-    if let Some((id, _)) = &node.leaf {
+    if let Some((id, _, _)) = &node.leaf {
         out.push(id.clone());
     }
     for child in node.children.values() {
@@ -1162,7 +1163,7 @@ fn render_browse(
                     if !child.children.is_empty() {
                         continue;
                     }
-                    let Some((id, size)) = &child.leaf else {
+                    let Some((id, size, hash)) = &child.leaf else {
                         continue;
                     };
                     ui.horizontal(|ui| {
@@ -1170,7 +1171,11 @@ fn render_browse(
                         if ui.checkbox(&mut checked, "").changed() {
                             set_selected(selected, std::slice::from_ref(id), checked);
                         }
-                        ui.label(format!("{ICON_FILE} {name}"));
+                        let resp = ui.label(format!("{ICON_FILE} {name}"));
+                        if let Some(h) = hash {
+                            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+                            resp.on_hover_text(format!("SHA-256: {hex}"));
+                        }
                     });
                     ui.label(format_size(*size));
                     ui.label(format_type(name));
@@ -1250,6 +1255,7 @@ mod tests {
             id: id.to_owned(),
             path: path.to_owned(),
             size,
+            hash: None,
         }
     }
 
@@ -1269,6 +1275,19 @@ mod tests {
         // Leaf carries the raw id, not the display component.
         let a = photos.children.get("a.txt").unwrap();
         assert_eq!(a.leaf.as_ref().unwrap().0, "photos%2fa.txt");
+    }
+
+    #[test]
+    fn tree_leaf_carries_hash() {
+        let entries = vec![EntryMeta {
+            id: "a.txt".to_owned(),
+            path: "a.txt".to_owned(),
+            size: 3,
+            hash: Some([0xAB; 32]),
+        }];
+        let tree = build_tree(&entries);
+        let a = tree.children.get("a.txt").unwrap();
+        assert_eq!(a.leaf.as_ref().unwrap().2, Some([0xAB; 32]));
     }
 
     #[test]

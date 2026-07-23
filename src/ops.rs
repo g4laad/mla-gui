@@ -80,6 +80,10 @@ pub struct EntryMeta {
     /// that are not valid relative paths.
     pub path: String,
     pub size: u64,
+    /// The archive's RECORDED SHA-256 for this entry (from its end-of-entry
+    /// block), or `None` when unavailable. This is the stored hash, not a
+    /// recomputation over the content.
+    pub hash: Option<[u8; 32]>,
 }
 
 /// Outcome of signature verification when opening an archive.
@@ -243,6 +247,7 @@ pub fn list_entries(
         let path = name
             .to_pathbuf_escaped_string()
             .unwrap_or_else(|_| id.clone());
+        let hash = reader.get_hash(&name).map_err(mla_err)?;
         let entry = reader
             .get_entry(name)
             .map_err(mla_err)?
@@ -251,6 +256,7 @@ pub fn list_entries(
             id,
             path,
             size: entry.get_size(),
+            hash,
         });
     }
     entries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -697,5 +703,48 @@ mod tests {
         assert_eq!(nested.path, "photos/2024/raw/b.txt");
         assert_eq!(nested.id, "photos%2f2024%2fraw%2fb.txt");
         assert_eq!(nested.size, b"nested".len() as u64);
+    }
+
+    #[test]
+    fn list_entries_returns_recorded_hash() {
+        fn make_archive(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+            let src = dir.join(format!("{name}.src"));
+            fs::write(&src, bytes).unwrap();
+            let archive = dir.join(format!("{name}.mla"));
+            let opts = CreateOptions {
+                output: archive.clone(),
+                inputs: vec![(src, "file.txt".to_owned())],
+                encryption_keys: vec![],
+                signing_keys: vec![],
+                compression_level: None,
+            };
+            assert_eq!(create(&opts).unwrap(), 1);
+            archive
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        let archive_a = make_archive(d, "a", b"same content");
+        let (entries_a, _) = list_entries(&archive_a, &[], &[]).unwrap();
+        assert_eq!(entries_a.len(), 1);
+        assert!(
+            entries_a[0].hash.is_some(),
+            "a freshly created entry must carry its recorded SHA-256"
+        );
+
+        let archive_b = make_archive(d, "b", b"same content");
+        let (entries_b, _) = list_entries(&archive_b, &[], &[]).unwrap();
+        assert_eq!(
+            entries_a[0].hash, entries_b[0].hash,
+            "identical content must yield identical recorded hashes"
+        );
+
+        let archive_c = make_archive(d, "c", b"different content");
+        let (entries_c, _) = list_entries(&archive_c, &[], &[]).unwrap();
+        assert_ne!(
+            entries_a[0].hash, entries_c[0].hash,
+            "different content must yield a different recorded hash"
+        );
     }
 }
