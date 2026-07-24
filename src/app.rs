@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::ops::{self, ArchiveInfo, CreateOptions, EntryMeta, Verification};
+use crate::ops::{self, ArchiveInfo, CreateOptions, EntryMeta, RepairOutcome, Verification};
 
 // Icon glyphs kept as ASCII-safe unicode escapes (repo convention).
 const ICON_FOLDER: &str = "\u{1F4C1}"; // file folder
@@ -33,6 +33,10 @@ enum JobResult {
     List(Result<(Vec<EntryMeta>, Verification), String>),
     Extract(Result<(usize, Verification), String>),
     Create(Result<usize, String>),
+    Repair(Result<RepairOutcome, String>),
+    /// Archive info for the Repair dialog's input archive, kept separate from
+    /// Browse's `archive_info` so the two dialogs never overwrite each other.
+    RepairInfo(Result<ArchiveInfo, String>),
 }
 
 /// A file-dialog outcome produced off the UI thread and applied in `update`.
@@ -49,6 +53,11 @@ enum DialogResult {
     AddFolder(PathBuf),
     /// Create: the archive path to write, which also starts the create job.
     SaveArchive(PathBuf),
+    /// Repair: the damaged archive to salvage.
+    RepairArchive(PathBuf),
+    /// Repair: the path to write the recovered archive to, which also starts
+    /// the repair job.
+    RepairOutput(PathBuf),
     /// Keys picked for one of the key slots.
     Keys(KeySlot, Vec<PathBuf>),
 }
@@ -60,6 +69,9 @@ enum KeySlot {
     Verification,
     CreateEncrypt,
     CreateSign,
+    RepairDecrypt,
+    RepairOutEncrypt,
+    RepairOutSign,
 }
 
 /// What a `multi_key_picker` row did this frame.
@@ -130,6 +142,18 @@ pub struct MlaGuiApp {
 
     // Keygen state.
     keygen_prefix: Option<PathBuf>,
+
+    // Repair state. Deliberately separate from Browse/Create so a repair in
+    // progress never disturbs an opened archive or a staged creation.
+    show_repair: bool,
+    repair_archive: Option<PathBuf>,
+    repair_info: Option<ArchiveInfo>,
+    repair_dec_keys: Vec<PathBuf>,
+    repair_out_enc_keys: Vec<PathBuf>,
+    repair_out_sign_keys: Vec<PathBuf>,
+    repair_compress: bool,
+    repair_level: u32,
+    repair_output: Option<PathBuf>,
 }
 
 impl MlaGuiApp {
@@ -140,6 +164,8 @@ impl MlaGuiApp {
             status: "Ready".to_owned(),
             create_compress: true,
             create_level: 5,
+            repair_compress: true,
+            repair_level: 5,
             dnd_available: std::env::var_os("WAYLAND_DISPLAY").is_none(),
             ..Default::default()
         }
@@ -209,6 +235,37 @@ impl MlaGuiApp {
             }
             JobResult::Create(Ok(n)) => {
                 self.status = format!("Created archive with {n} entries");
+            }
+            JobResult::Repair(Ok(outcome)) => {
+                let out = self
+                    .repair_output
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.status = if outcome.complete {
+                    format!("Recovered archive written to {out} (complete \u{2014} no data lost)")
+                } else {
+                    format!(
+                        "Recovered archive written to {out} (partial \u{2014} stopped at {})",
+                        outcome.stop_reason
+                    )
+                };
+                self.show_repair = false;
+            }
+            JobResult::RepairInfo(Ok(info)) => {
+                self.repair_info = Some(info);
+                self.status = format!(
+                    "Damaged archive: encryption={}, signature={}",
+                    info.encryption, info.signature
+                );
+            }
+            JobResult::Repair(Err(e)) => {
+                // Leave the dialog open so the user can adjust keys and retry.
+                self.status = format!("Error: {e}");
+            }
+            JobResult::RepairInfo(Err(e)) => {
+                self.repair_info = None;
+                self.status = format!("Error: {e}");
             }
             JobResult::List(Err(e)) => {
                 // The archive can no longer be listed with the current keys
@@ -319,12 +376,43 @@ impl MlaGuiApp {
                     JobResult::Create(ops::create(&opts).map_err(|e| e.to_string()))
                 });
             }
+            DialogResult::RepairArchive(path) => {
+                self.repair_archive = Some(path.clone());
+                self.repair_info = None;
+                self.spawn_job(ctx, move || {
+                    JobResult::RepairInfo(ops::read_archive_info(&path).map_err(|e| e.to_string()))
+                });
+            }
+            DialogResult::RepairOutput(path) => {
+                let Some(archive) = self.repair_archive.clone() else {
+                    self.status = "Choose a damaged archive first".to_owned();
+                    return;
+                };
+                self.repair_output = Some(path.clone());
+                let dec = self.repair_dec_keys.clone();
+                let enc = self.repair_out_enc_keys.clone();
+                let sign = self.repair_out_sign_keys.clone();
+                let level = if self.repair_compress {
+                    Some(self.repair_level)
+                } else {
+                    None
+                };
+                self.spawn_job(ctx, move || {
+                    JobResult::Repair(
+                        ops::repair(&archive, &dec, &path, &enc, &sign, level)
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+            }
             DialogResult::Keys(slot, paths) => {
                 match slot {
                     KeySlot::Decryption => self.decryption_keys.extend(paths),
                     KeySlot::Verification => self.verification_keys.extend(paths),
                     KeySlot::CreateEncrypt => self.create_enc_keys.extend(paths),
                     KeySlot::CreateSign => self.create_sign_keys.extend(paths),
+                    KeySlot::RepairDecrypt => self.repair_dec_keys.extend(paths),
+                    KeySlot::RepairOutEncrypt => self.repair_out_enc_keys.extend(paths),
+                    KeySlot::RepairOutSign => self.repair_out_sign_keys.extend(paths),
                 }
                 // Adding a decryption/verification key in the Open dialog must
                 // refresh the archive-state section, which only a List job
@@ -365,6 +453,7 @@ impl eframe::App for MlaGuiApp {
         });
         self.keygen_window(&ctx);
         self.open_dialog(&ctx);
+        self.repair_dialog(&ctx);
     }
 }
 
@@ -382,6 +471,10 @@ impl MlaGuiApp {
                     if ui.button(format!("{ICON_FILE} Create")).clicked() {
                         self.mode = Mode::Create;
                         self.show_open = false;
+                        ui.close();
+                    }
+                    if ui.button(format!("{ICON_WARN} Repair\u{2026}")).clicked() {
+                        self.show_repair = true;
                         ui.close();
                     }
                     ui.separator();
@@ -546,6 +639,154 @@ impl MlaGuiApp {
             });
         if !open {
             self.show_open = false;
+        }
+    }
+
+    /// Modal shown by File \u{25B8} Repair\u{2026}: salvage a truncated or
+    /// damaged archive into a fresh, valid one. The mla truncated reader never
+    /// verifies signatures, so the original signature is always lost.
+    fn repair_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_repair {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Repair a damaged archive")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if ui
+                    .button(format!("{ICON_WARN} Choose damaged archive (.mla)\u{2026}"))
+                    .clicked()
+                {
+                    self.spawn_dialog(ctx, || {
+                        rfd::FileDialog::new()
+                            .add_filter("MLA archive", &["mla"])
+                            .pick_file()
+                            .map(DialogResult::RepairArchive)
+                    });
+                }
+                match &self.repair_archive {
+                    Some(p) => {
+                        ui.monospace(p.display().to_string());
+                    }
+                    None => {
+                        ui.weak("No archive chosen.");
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+
+                ui.strong("Damaged archive state");
+                match self.repair_info {
+                    None => {
+                        ui.weak("Pick an archive to read its state.");
+                    }
+                    Some(info) => {
+                        if info.encryption {
+                            ui.colored_label(
+                                egui::Color32::GREEN,
+                                format!("{ICON_LOCK} Encrypted \u{2013} add its decryption key"),
+                            );
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                format!("{ICON_UNLOCK} Not encrypted"),
+                            );
+                        }
+                        if info.signature {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                format!(
+                                    "{ICON_SIGN} Signed \u{2013} the signature is not recoverable"
+                                ),
+                            );
+                        } else {
+                            ui.colored_label(egui::Color32::GRAY, "Not signed");
+                        }
+                    }
+                }
+                ui.small(
+                    "Recovery drops the original signature: the recovered archive is \
+                     unsigned unless you add a signing key below.",
+                );
+                ui.add_space(8.0);
+
+                if multi_key_picker(ui, "Decryption key (.mlapriv)", &mut self.repair_dec_keys)
+                    == KeyPickerAction::Pick
+                {
+                    self.spawn_key_dialog(ctx, KeySlot::RepairDecrypt, "mlapriv");
+                }
+                ui.small("Leave empty for an unencrypted archive.");
+                ui.add_space(8.0);
+                ui.separator();
+
+                egui::CollapsingHeader::new(format!("{ICON_KEY} Recovered archive options"))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if multi_key_picker(
+                            ui,
+                            "Encrypt for (.mlapub)",
+                            &mut self.repair_out_enc_keys,
+                        ) == KeyPickerAction::Pick
+                        {
+                            self.spawn_key_dialog(ctx, KeySlot::RepairOutEncrypt, "mlapub");
+                        }
+                        if self.repair_out_enc_keys.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "No recipient \u{2014} recovered archive will NOT be encrypted.",
+                            );
+                        }
+                        ui.add_space(6.0);
+                        if multi_key_picker(
+                            ui,
+                            "Sign with (.mlapriv)",
+                            &mut self.repair_out_sign_keys,
+                        ) == KeyPickerAction::Pick
+                        {
+                            self.spawn_key_dialog(ctx, KeySlot::RepairOutSign, "mlapriv");
+                        }
+                        if !self.repair_out_sign_keys.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "Signing here is a NEW authorship claim, not the original \
+                                 signature.",
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.repair_compress, "Compress");
+                        if self.repair_compress {
+                            ui.add(
+                                egui::Slider::new(&mut self.repair_level, 0..=11)
+                                    .text("compression level"),
+                            );
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_repair = self.repair_archive.is_some() && !self.busy;
+                    if ui
+                        .add_enabled(can_repair, egui::Button::new("Recover to\u{2026}"))
+                        .clicked()
+                    {
+                        self.spawn_dialog(ctx, || {
+                            rfd::FileDialog::new()
+                                .add_filter("MLA archive", &["mla"])
+                                .set_file_name("recovered.mla")
+                                .save_file()
+                                .map(DialogResult::RepairOutput)
+                        });
+                    }
+                    if self.busy {
+                        ui.spinner();
+                    }
+                });
+            });
+        if !open {
+            self.show_repair = false;
         }
     }
 
@@ -1365,6 +1606,45 @@ mod tests {
         app.poll_job();
         assert!(app.verification.is_none());
         assert!(!app.pending_open);
+    }
+
+    #[test]
+    fn repair_complete_sets_success_status() {
+        let mut app = MlaGuiApp::default();
+        app.show_repair = true;
+        app.repair_output = Some(PathBuf::from("/tmp/recovered.mla"));
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::Repair(Ok(RepairOutcome {
+            complete: true,
+            stop_reason: "EndOfOriginalArchiveData".to_owned(),
+        })))
+        .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert!(app.status.contains("/tmp/recovered.mla"));
+        assert!(app.status.contains("complete"));
+        assert!(!app.status.contains("partial"));
+        // A clean recovery closes the dialog.
+        assert!(!app.show_repair);
+    }
+
+    #[test]
+    fn repair_partial_reports_stop_reason_and_keeps_dialog_open() {
+        let mut app = MlaGuiApp::default();
+        app.show_repair = true;
+        app.repair_output = Some(PathBuf::from("/tmp/recovered.mla"));
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::Repair(Ok(RepairOutcome {
+            complete: false,
+            stop_reason: "UnfinishedEntries { names: [two.bin] }".to_owned(),
+        })))
+        .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert!(app.status.contains("partial"));
+        assert!(app.status.contains("two.bin"));
+        // A partial recovery still produced a file, so the dialog closes too.
+        assert!(!app.show_repair);
     }
 
     #[test]
