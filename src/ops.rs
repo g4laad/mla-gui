@@ -5,12 +5,16 @@ use std::path::{Component, Path, PathBuf};
 
 use mla::ArchiveReader;
 use mla::ArchiveWriter;
-use mla::config::{ArchiveReaderConfig, ArchiveWriterConfig};
+use mla::TruncatedArchiveReader;
+use mla::config::{
+    ArchiveReaderConfig, ArchiveWriterConfig, TruncatedReaderConfig, TruncatedReaderDecryptionMode,
+};
 use mla::crypto::mlakey::{
     MLADecryptionPrivateKey, MLAEncryptionPublicKey, MLAPrivateKey, MLAPublicKey,
     MLASignatureVerificationPublicKey, MLASigningPrivateKey, generate_mla_keypair,
 };
 use mla::entry::EntryName;
+use mla::errors::TruncatedReadError;
 
 /// All errors surfaced to the UI as human-readable strings.
 #[derive(Debug)]
@@ -423,6 +427,76 @@ pub fn create(opts: &CreateOptions) -> Result<usize, CoreError> {
     Ok(count)
 }
 
+/// Outcome of a best-effort archive recovery.
+#[derive(Debug, Clone)]
+pub struct RepairOutcome {
+    /// True when recovery reached the clean end of the original archive data
+    /// (`TruncatedReadError::EndOfOriginalArchiveData`) — nothing was lost.
+    /// False means a valid archive was still written with whatever could be
+    /// salvaged before recovery stopped.
+    pub complete: bool,
+    /// Human-readable reason recovery stopped (the debug form of the mla
+    /// `TruncatedReadError`), for display in the status bar.
+    pub stop_reason: String,
+}
+
+/// Best-effort recovery of a possibly-truncated/damaged `archive` into a fresh,
+/// valid archive at `output`.
+///
+/// `decryption_keys` describe the INPUT: empty means "treat the input as
+/// unencrypted"; non-empty means "the input is encrypted, decrypt with these".
+/// `out_encryption_keys` / `out_signing_keys` / `out_compression_level`
+/// describe the OUTPUT archive, exactly like `create` (empty key slices ⇒ that
+/// layer is absent). The recovered archive is never signed by the original
+/// signer: truncated reading cannot verify or reproduce the source signature.
+pub fn repair(
+    archive: &Path,
+    decryption_keys: &[PathBuf],
+    output: &Path,
+    out_encryption_keys: &[PathBuf],
+    out_signing_keys: &[PathBuf],
+    out_compression_level: Option<u32>,
+) -> Result<RepairOutcome, CoreError> {
+    let src = BufReader::new(File::open(archive)?);
+    let reader_config = if decryption_keys.is_empty() {
+        TruncatedReaderConfig::without_signature_verification_without_encryption()
+    } else {
+        let dk = load_decryption_keys(decryption_keys)?;
+        TruncatedReaderConfig::without_signature_verification_with_encryption(
+            &dk,
+            TruncatedReaderDecryptionMode::OnlyAuthenticatedData,
+        )
+    };
+    let mut trunc = TruncatedArchiveReader::from_config(src, reader_config).map_err(mla_err)?;
+
+    let enc = load_encryption_public_keys(out_encryption_keys)?;
+    let sign = load_signing_keys(out_signing_keys)?;
+    let base = match (enc.is_empty(), sign.is_empty()) {
+        (false, false) => ArchiveWriterConfig::with_encryption_with_signature(&enc, &sign),
+        (false, true) => ArchiveWriterConfig::with_encryption_without_signature(&enc),
+        (true, false) => ArchiveWriterConfig::without_encryption_with_signature(&sign),
+        (true, true) => ArchiveWriterConfig::without_encryption_without_signature(),
+    }
+    .map_err(|e| CoreError::Mla(format!("{e:?}")))?;
+    let writer_config = match out_compression_level {
+        Some(level) => base
+            .with_compression_level(level)
+            .map_err(|e| CoreError::Mla(format!("{e:?}")))?,
+        None => base.without_compression(),
+    };
+
+    let out = BufWriter::new(File::create(output)?);
+    let writer = ArchiveWriter::from_config(out, writer_config).map_err(mla_err)?;
+
+    // `convert_to_archive` consumes and finalizes `writer` internally; do not
+    // call `finalize()` here.
+    let stop = trunc.convert_to_archive(writer).map_err(mla_err)?;
+    Ok(RepairOutcome {
+        complete: matches!(stop, TruncatedReadError::EndOfOriginalArchiveData),
+        stop_reason: format!("{stop:?}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +819,184 @@ mod tests {
         assert_ne!(
             entries_a[0].hash, entries_c[0].hash,
             "different content must yield a different recorded hash"
+        );
+    }
+
+    #[test]
+    fn repair_recovers_all_entries_from_a_valid_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        let a = d.join("a.src");
+        let b = d.join("b.src");
+        fs::write(&a, b"top").unwrap();
+        fs::write(&b, b"nested").unwrap();
+
+        let archive = d.join("intact.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![
+                (a, "photos/a.txt".to_owned()),
+                (b, "photos/b.txt".to_owned()),
+            ],
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 2);
+
+        let recovered = d.join("recovered.mla");
+        let outcome = repair(&archive, &[], &recovered, &[], &[], None).unwrap();
+        assert!(
+            outcome.complete,
+            "an intact archive must recover cleanly, stopped at {}",
+            outcome.stop_reason
+        );
+
+        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "photos/a.txt");
+        assert_eq!(entries[1].path, "photos/b.txt");
+
+        let outdir = d.join("extracted");
+        let (n, _) = extract(&recovered, &[], &[], &HashSet::new(), &outdir).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(fs::read(outdir.join("photos/a.txt")).unwrap(), b"top");
+        assert_eq!(fs::read(outdir.join("photos/b.txt")).unwrap(), b"nested");
+    }
+
+    #[test]
+    fn repair_decrypts_encrypted_input() {
+        with_large_stack(repair_decrypts_encrypted_input_body);
+    }
+
+    fn repair_decrypts_encrypted_input_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        let (recv_pub, recv_priv) = generate_keypair(&d.join("receiver")).unwrap();
+
+        let input = d.join("hello.txt");
+        fs::write(&input, b"hello mla").unwrap();
+
+        let archive = d.join("secret.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(input, "hello.txt".to_owned())],
+            encryption_keys: vec![recv_pub],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+        assert!(read_archive_info(&archive).unwrap().encryption);
+
+        // Recover the encrypted input into a plaintext output (no output keys).
+        let recovered = d.join("recovered.mla");
+        let outcome = repair(&archive, &[recv_priv], &recovered, &[], &[], None).unwrap();
+        assert!(
+            outcome.complete,
+            "an intact encrypted archive must recover cleanly, stopped at {}",
+            outcome.stop_reason
+        );
+
+        let info = read_archive_info(&recovered).unwrap();
+        assert!(!info.encryption, "empty output keys must drop encryption");
+        assert!(!info.signature);
+
+        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "hello.txt");
+        assert_eq!(entries[0].size, "hello mla".len() as u64);
+
+        let outdir = d.join("extracted");
+        let (n, _) = extract(&recovered, &[], &[], &HashSet::new(), &outdir).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fs::read(outdir.join("hello.txt")).unwrap(), b"hello mla");
+    }
+
+    #[test]
+    fn repair_salvages_a_truncated_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+
+        let first = vec![b'A'; 4096];
+        let second = vec![b'B'; 4096];
+        let a = d.join("a.src");
+        let b = d.join("b.src");
+        fs::write(&a, &first).unwrap();
+        fs::write(&b, &second).unwrap();
+
+        let archive = d.join("intact.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(a, "one.bin".to_owned()), (b, "two.bin".to_owned())],
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 2);
+
+        // Simulate an interrupted write by dropping trailing bytes. The cut
+        // size matters: this archive is 8598 bytes and its trailing index is
+        // ~100 bytes, so a small cut (e.g. 40) makes the archive unopenable
+        // through the normal reader yet still recovers *completely* — every
+        // entry's data precedes the index. 2000 bytes reaches into the second
+        // entry's 4 KiB of data, which is what makes recovery genuinely
+        // partial: `one.bin` survives whole, `two.bin` is cut short.
+        const CUT: usize = 2000;
+        let bytes = fs::read(&archive).unwrap();
+        let truncated = d.join("truncated.mla");
+        fs::write(&truncated, &bytes[..bytes.len() - CUT]).unwrap();
+
+        assert!(
+            list_entries(&truncated, &[], &[]).is_err(),
+            "a truncated archive must not open through the normal reader"
+        );
+
+        let recovered = d.join("recovered.mla");
+        let outcome = repair(&truncated, &[], &recovered, &[], &[], None).unwrap();
+        assert!(
+            !outcome.complete,
+            "recovery stopped mid-data, so it cannot report a clean end: {}",
+            outcome.stop_reason
+        );
+        assert!(
+            outcome.stop_reason.contains("two.bin"),
+            "the stop reason must name the entry that was cut short, got {}",
+            outcome.stop_reason
+        );
+
+        // The salvaged archive must itself be a valid, readable archive.
+        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        assert_eq!(entries.len(), 2);
+        let survivor = entries
+            .iter()
+            .find(|e| e.path == "one.bin")
+            .expect("the first entry's data precedes the truncation point");
+        assert_eq!(
+            survivor.size,
+            first.len() as u64,
+            "an entry written before the cut must be recovered whole"
+        );
+        let partial = entries.iter().find(|e| e.path == "two.bin").unwrap();
+        assert!(
+            partial.size > 0 && partial.size < second.len() as u64,
+            "the cut entry must be salvaged partially, got {} of {}",
+            partial.size,
+            second.len()
+        );
+
+        let outdir = d.join("extracted");
+        extract(&recovered, &[], &[], &HashSet::new(), &outdir).unwrap();
+        assert_eq!(
+            fs::read(outdir.join("one.bin")).unwrap(),
+            first,
+            "the surviving entry must round-trip byte-for-byte"
+        );
+        assert_eq!(
+            fs::read(outdir.join("two.bin")).unwrap(),
+            second[..partial.size as usize],
+            "the salvaged prefix of the cut entry must match the original bytes"
         );
     }
 }
