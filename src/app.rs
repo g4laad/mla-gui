@@ -254,10 +254,6 @@ impl MlaGuiApp {
             }
             JobResult::RepairInfo(Ok(info)) => {
                 self.repair_info = Some(info);
-                self.status = format!(
-                    "Damaged archive: encryption={}, signature={}",
-                    info.encryption, info.signature
-                );
             }
             JobResult::Repair(Err(e)) => {
                 // Leave the dialog open so the user can adjust keys and retry.
@@ -1629,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_partial_reports_stop_reason_and_keeps_dialog_open() {
+    fn repair_partial_reports_stop_reason_and_closes_dialog() {
         let mut app = MlaGuiApp::default();
         app.show_repair = true;
         app.repair_output = Some(PathBuf::from("/tmp/recovered.mla"));
@@ -1643,7 +1639,8 @@ mod tests {
         app.poll_job();
         assert!(app.status.contains("partial"));
         assert!(app.status.contains("two.bin"));
-        // A partial recovery still produced a file, so the dialog closes too.
+        // A partial recovery still wrote a valid file, so the dialog closes just
+        // as it does for a clean recovery.
         assert!(!app.show_repair);
     }
 
