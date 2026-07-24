@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
+use egui_extras::{Column, TableBuilder};
+
 use crate::ops::{self, ArchiveInfo, CreateOptions, EntryMeta, RepairOutcome, Verification};
 
 // Icon glyphs kept as ASCII-safe unicode escapes (repo convention).
@@ -1011,7 +1013,13 @@ impl MlaGuiApp {
         }
         ui.add_space(4.0);
         if let Some(tree) = self.tree.as_ref() {
-            render_browse(ui, tree, &mut self.current_path, &mut self.selected);
+            render_browse(
+                ui,
+                "browse-entries",
+                tree,
+                &mut self.current_path,
+                &mut self.selected,
+            );
         }
     }
 
@@ -1147,6 +1155,7 @@ impl MlaGuiApp {
         } else if let Some(tree) = self.create_tree.as_ref() {
             render_browse(
                 ui,
+                "create-entries",
                 tree,
                 &mut self.create_current_path,
                 &mut self.create_selected,
@@ -1300,15 +1309,20 @@ fn set_selected(selected: &mut HashSet<String>, ids: &[String], on: bool) {
 }
 
 /// Render the breadcrumb, an up row, and the current folder's contents as a
-/// three-column grid (Name / Size / Type). Each row has a checkbox that selects
-/// the entry (a folder's checkbox toggles its whole subtree); a folder's name
-/// is a button that descends into it on a double-click. Selection and
-/// navigation are separate controls, so opening a folder never changes the
-/// selection.
+/// three-column table (Name / Size / Type) that spans the full width of the
+/// panel: `Name` and `Size` have user-draggable separators and the trailing
+/// `Type` column absorbs whatever width is left, so the header, stripes and
+/// rows always reach the right edge. Each row has a checkbox that selects the
+/// entry (a folder's checkbox toggles its whole subtree); a folder's name is a
+/// button that descends into it on a double-click. Selection and navigation
+/// are separate controls, so opening a folder never changes the selection.
+/// `id_salt` keys the per-view column widths egui remembers, so the Browse and
+/// Create views resize independently.
 /// Kept a free function so `tree` (read) and `current_path`/`selected` (write)
 /// are disjoint borrows.
 fn render_browse(
     ui: &mut egui::Ui,
+    id_salt: &str,
     tree: &FileTree,
     current_path: &mut Vec<String>,
     selected: &mut HashSet<String>,
@@ -1335,54 +1349,82 @@ fn render_browse(
         return;
     };
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("entries")
-            .num_columns(3)
-            .striped(true)
-            .min_col_width(80.0)
-            .show(ui, |ui| {
+    let row_height = egui::TextStyle::Body
+        .resolve(ui.style())
+        .size
+        .max(ui.spacing().interact_size.y);
+    let table_height = ui.available_height();
+    let at_root = current_path.is_empty();
+    let mut go_up = false;
+    let mut navigate_into: Option<String> = None;
+
+    TableBuilder::new(ui)
+        .id_salt(id_salt)
+        .striped(true)
+        .resizable(true)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        // Fill the panel instead of shrinking to the content, both ways.
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+        .max_scroll_height(table_height)
+        .column(Column::initial(320.0).at_least(160.0).clip(true))
+        .column(Column::initial(110.0).at_least(70.0).clip(true))
+        // Last + `remainder` is what makes the table span the whole width: it
+        // is re-fitted to the leftover width every frame, so the row keeps
+        // reaching the right edge after a window resize or a column drag.
+        .column(Column::remainder().at_least(90.0).clip(true))
+        .header(row_height, |mut header| {
+            header.col(|ui| {
                 ui.strong("Name");
+            });
+            header.col(|ui| {
                 ui.strong("Size");
+            });
+            header.col(|ui| {
                 ui.strong("Type");
-                ui.end_row();
+            });
+        })
+        .body(|mut body| {
+            if !at_root {
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
+                        if ui
+                            .selectable_label(false, format!("{ICON_UP} .."))
+                            .clicked()
+                        {
+                            go_up = true;
+                        }
+                    });
+                    row.col(|_| {});
+                    row.col(|_| {});
+                });
+            }
 
-                if !current_path.is_empty() {
-                    if ui
-                        .selectable_label(false, format!("{ICON_UP} .."))
-                        .clicked()
-                    {
-                        current_path.pop();
-                    }
-                    ui.label("");
-                    ui.label("");
-                    ui.end_row();
+            // Folders first: a checkbox selects the whole subtree; the name
+            // label navigates into the folder on double-click. Selection and
+            // navigation are separate controls so opening a folder never
+            // changes the selection.
+            for (name, child) in &node.children {
+                if child.children.is_empty() {
+                    continue;
                 }
-
-                let mut navigate_into: Option<String> = None;
-
-                // Folders first: a checkbox selects the whole subtree; the name
-                // label navigates into the folder on double-click. Selection and
-                // navigation are separate controls so opening a folder never
-                // changes the selection.
-                for (name, child) in &node.children {
-                    if child.children.is_empty() {
-                        continue;
-                    }
-                    let mut ids = Vec::new();
-                    collect_ids(child, &mut ids);
-                    let total = ids.len();
-                    let sel = ids.iter().filter(|id| selected.contains(*id)).count();
-                    let all = total > 0 && sel == total;
-                    ui.horizontal(|ui| {
+                let mut ids = Vec::new();
+                collect_ids(child, &mut ids);
+                let total = ids.len();
+                let sel = ids.iter().filter(|id| selected.contains(*id)).count();
+                let all = total > 0 && sel == total;
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
                         let mut checked = all;
                         if ui.checkbox(&mut checked, "").changed() {
                             set_selected(selected, &ids, checked);
                         }
                         // The folder name is a button so it clearly reads as
                         // clickable: it highlights on hover and shows a
-                        // pointing-hand cursor. A double-click descends into the
-                        // folder (unchanged behavior). Selection stays on the
-                        // checkbox above, so navigating never changes `selected`.
+                        // pointing-hand cursor. A double-click descends into
+                        // the folder (unchanged behavior). Selection stays on
+                        // the checkbox above, so navigating never changes
+                        // `selected`.
                         if ui
                             .add(egui::Button::new(format!("{ICON_FOLDER} {name}")))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1391,19 +1433,24 @@ fn render_browse(
                             navigate_into = Some(name.clone());
                         }
                     });
-                    ui.label(format!("{total} items"));
-                    ui.label("Folder");
-                    ui.end_row();
+                    row.col(|ui| {
+                        ui.label(format!("{total} items"));
+                    });
+                    row.col(|ui| {
+                        ui.label("Folder");
+                    });
+                });
+            }
+            // Then files: a checkbox selects the single entry.
+            for (name, child) in &node.children {
+                if !child.children.is_empty() {
+                    continue;
                 }
-                // Then files: a checkbox selects the single entry.
-                for (name, child) in &node.children {
-                    if !child.children.is_empty() {
-                        continue;
-                    }
-                    let Some((id, size, hash)) = &child.leaf else {
-                        continue;
-                    };
-                    ui.horizontal(|ui| {
+                let Some((id, size, hash)) = &child.leaf else {
+                    continue;
+                };
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
                         let mut checked = selected.contains(id);
                         if ui.checkbox(&mut checked, "").changed() {
                             set_selected(selected, std::slice::from_ref(id), checked);
@@ -1414,16 +1461,22 @@ fn render_browse(
                             resp.on_hover_text(format!("SHA-256: {hex}"));
                         }
                     });
-                    ui.label(format_size(*size));
-                    ui.label(format_type(name));
-                    ui.end_row();
-                }
+                    row.col(|ui| {
+                        ui.label(format_size(*size));
+                    });
+                    row.col(|ui| {
+                        ui.label(format_type(name));
+                    });
+                });
+            }
+        });
 
-                if let Some(name) = navigate_into {
-                    current_path.push(name);
-                }
-            });
-    });
+    if go_up {
+        current_path.pop();
+    }
+    if let Some(name) = navigate_into {
+        current_path.push(name);
+    }
 }
 
 fn verification_text(v: Verification) -> String {

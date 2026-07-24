@@ -8,6 +8,7 @@ license = "LGPL-3.0-only"
 [dependencies]
 eframe = "0.35"
 egui = "0.35"
+egui_extras = { version = "0.35", default-features = false }
 mla = "2.1.0"
 rfd = "0.17"
 
