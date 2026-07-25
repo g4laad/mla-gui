@@ -235,11 +235,28 @@ fn build_reader_config(
     Ok(config)
 }
 
+/// Whether `list_entries` reads each entry's recorded SHA-256.
+///
+/// Reading it is not free: `mla` seeks to the entry's end-of-entry block and
+/// deserializes it through the archive's compression/decryption layers, once
+/// per entry. Measured on a 2000-entry archive that roughly doubles the time
+/// a full listing takes, so the caller asks for it only when it will be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashRead {
+    /// Read `EntryMeta.hash` for every entry.
+    Recorded,
+    /// Skip the read; every `EntryMeta.hash` is `None`.
+    Skip,
+}
+
 /// List entries with their decompressed sizes, keyed by lossless escaped ids.
+/// `hashes` decides whether each entry's recorded SHA-256 is read too — see
+/// [`HashRead`].
 pub fn list_entries(
     archive: &Path,
     decryption_keys: &[PathBuf],
     verification_keys: &[PathBuf],
+    hashes: HashRead,
 ) -> Result<(Vec<EntryMeta>, Verification), CoreError> {
     let src = BufReader::new(File::open(archive)?);
     let config = build_reader_config(decryption_keys, verification_keys)?;
@@ -251,7 +268,10 @@ pub fn list_entries(
         let path = name
             .to_pathbuf_escaped_string()
             .unwrap_or_else(|_| id.clone());
-        let hash = reader.get_hash(&name).map_err(mla_err)?;
+        let hash = match hashes {
+            HashRead::Recorded => reader.get_hash(&name).map_err(mla_err)?,
+            HashRead::Skip => None,
+        };
         let entry = reader
             .get_entry(name)
             .map_err(mla_err)?
@@ -557,8 +577,13 @@ mod tests {
         assert!(info.signature);
 
         // List with the matching keys.
-        let (entries, verification) =
-            list_entries(&archive, &[recv_priv.clone()], &[send_pub.clone()]).unwrap();
+        let (entries, verification) = list_entries(
+            &archive,
+            &[recv_priv.clone()],
+            &[send_pub.clone()],
+            HashRead::Recorded,
+        )
+        .unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].id.contains("hello.txt"));
         assert_eq!(entries[0].size, "hello mla".len() as u64);
@@ -612,7 +637,7 @@ mod tests {
         assert!(!info.encryption);
         assert!(!info.signature);
 
-        let (entries, verification) = list_entries(&archive, &[], &[]).unwrap();
+        let (entries, verification) = list_entries(&archive, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].size, 4096);
         assert_eq!(verification, Verification::NotRequested);
@@ -656,7 +681,8 @@ mod tests {
 
         // Opening with ONLY B's private key must succeed — the multi-recipient
         // contract the multi-key UI now exposes.
-        let (entries, verification) = list_entries(&archive, &[b_priv.clone()], &[]).unwrap();
+        let (entries, verification) =
+            list_entries(&archive, &[b_priv.clone()], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].id.contains("hello.txt"));
         assert_eq!(entries[0].size, "hello mla".len() as u64);
@@ -685,7 +711,8 @@ mod tests {
         assert_eq!(create(&opts).unwrap(), 1);
 
         // Listing with the wrong verification key must fail loudly.
-        let err = list_entries(&archive, &[], &[sender_b_pub.clone()]).unwrap_err();
+        let err =
+            list_entries(&archive, &[], &[sender_b_pub.clone()], HashRead::Recorded).unwrap_err();
         assert!(
             err.to_string().contains("signature verification FAILED"),
             "unexpected error: {err}"
@@ -769,7 +796,7 @@ mod tests {
         };
         assert_eq!(create(&opts).unwrap(), 2);
 
-        let (entries, _) = list_entries(&archive, &[], &[]).unwrap();
+        let (entries, _) = list_entries(&archive, &[], &[], HashRead::Recorded).unwrap();
         let nested = entries
             .iter()
             .find(|e| e.path.ends_with("b.txt"))
@@ -800,7 +827,7 @@ mod tests {
         let d = dir.path();
 
         let archive_a = make_archive(d, "a", b"same content");
-        let (entries_a, _) = list_entries(&archive_a, &[], &[]).unwrap();
+        let (entries_a, _) = list_entries(&archive_a, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries_a.len(), 1);
         assert!(
             entries_a[0].hash.is_some(),
@@ -808,18 +835,50 @@ mod tests {
         );
 
         let archive_b = make_archive(d, "b", b"same content");
-        let (entries_b, _) = list_entries(&archive_b, &[], &[]).unwrap();
+        let (entries_b, _) = list_entries(&archive_b, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(
             entries_a[0].hash, entries_b[0].hash,
             "identical content must yield identical recorded hashes"
         );
 
         let archive_c = make_archive(d, "c", b"different content");
-        let (entries_c, _) = list_entries(&archive_c, &[], &[]).unwrap();
+        let (entries_c, _) = list_entries(&archive_c, &[], &[], HashRead::Recorded).unwrap();
         assert_ne!(
             entries_a[0].hash, entries_c[0].hash,
             "different content must yield a different recorded hash"
         );
+    }
+
+    #[test]
+    fn list_entries_skips_hashes_when_not_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let src = d.join("file.src");
+        fs::write(&src, b"content").unwrap();
+        let archive = d.join("skip.mla");
+        let opts = CreateOptions {
+            output: archive.clone(),
+            inputs: vec![(src, "file.txt".to_owned())],
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            compression_level: None,
+        };
+        assert_eq!(create(&opts).unwrap(), 1);
+
+        // The same archive, listed both ways: only the hash differs.
+        let (with_hash, _) = list_entries(&archive, &[], &[], HashRead::Recorded).unwrap();
+        let (without, _) = list_entries(&archive, &[], &[], HashRead::Skip).unwrap();
+        assert_eq!(with_hash.len(), 1);
+        assert_eq!(without.len(), 1);
+        assert!(with_hash[0].hash.is_some());
+        assert!(
+            without[0].hash.is_none(),
+            "HashRead::Skip must not read the recorded hash"
+        );
+        // Everything else the UI depends on is unaffected by skipping.
+        assert_eq!(with_hash[0].id, without[0].id);
+        assert_eq!(with_hash[0].path, without[0].path);
+        assert_eq!(with_hash[0].size, without[0].size);
     }
 
     #[test]
@@ -853,7 +912,7 @@ mod tests {
             outcome.stop_reason
         );
 
-        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        let (entries, _) = list_entries(&recovered, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, "photos/a.txt");
         assert_eq!(entries[1].path, "photos/b.txt");
@@ -903,7 +962,7 @@ mod tests {
         assert!(!info.encryption, "empty output keys must drop encryption");
         assert!(!info.signature);
 
-        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        let (entries, _) = list_entries(&recovered, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "hello.txt");
         assert_eq!(entries[0].size, "hello mla".len() as u64);
@@ -949,7 +1008,7 @@ mod tests {
         fs::write(&truncated, &bytes[..bytes.len() - CUT]).unwrap();
 
         assert!(
-            list_entries(&truncated, &[], &[]).is_err(),
+            list_entries(&truncated, &[], &[], HashRead::Recorded).is_err(),
             "a truncated archive must not open through the normal reader"
         );
 
@@ -967,7 +1026,7 @@ mod tests {
         );
 
         // The salvaged archive must itself be a valid, readable archive.
-        let (entries, _) = list_entries(&recovered, &[], &[]).unwrap();
+        let (entries, _) = list_entries(&recovered, &[], &[], HashRead::Recorded).unwrap();
         assert_eq!(entries.len(), 2);
         let survivor = entries
             .iter()

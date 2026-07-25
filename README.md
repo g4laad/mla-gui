@@ -8,8 +8,11 @@ no web view, no bundled runtime.
 ## Features
 
 - **Open & browse** an archive in a file-manager view: a breadcrumb tree of its
-  entries (`Name` / `Size` / `Type` / `SHA-256`, the archive's recorded per-entry
-  hash), navigable by double-clicking folders.
+  entries (`Name` / `Size` / `Type`), navigable by double-clicking folders.
+  Enable `File ▸ Settings ▸ Show each entry's SHA-256` to add a
+  fourth column with the archive's recorded per-entry hash; it is off by
+  default because reading those hashes roughly doubles how long opening an
+  archive takes.
 - **Inspect** an archive's encryption and signature flags without any key, and
   see signature-verification results once verification keys are supplied.
 - **Extract** selected entries — or all — to a directory, with path-traversal
@@ -21,10 +24,11 @@ no web view, no bundled runtime.
 - **Keygen** — generate an MLA keypair (`<prefix>.mlapub` / `<prefix>.mlapriv`);
   the private key is written `0o600` on Unix.
 
-Everything lives in one window. The **File** menu drives the three entry points
-(Open / Create / Generate keys); Open and Generate keys are modal windows, while
-Browse and Create are full-window workspaces. Operations run on a background
-thread with an `mpsc` result channel, so the UI never blocks.
+Everything lives in one window. The **File** menu drives the entry points
+(Open / Create / Repair / Generate keys / Settings); Open, Repair, Generate
+keys and Settings are modal windows, while Browse and Create are full-window
+workspaces. Operations run on a background thread with an `mpsc` result
+channel, so the UI never blocks.
 
 ## Install
 

@@ -17,6 +17,7 @@ const ICON_WARN: &str = "\u{26A0}"; // warning sign
 const ICON_UP: &str = "\u{2B06}"; // up arrow
 const ICON_HOME: &str = "\u{1F3E0}"; // house
 const ICON_KEY: &str = "\u{1F511}"; // key
+const ICON_GEAR: &str = "\u{2699}"; // gear
 
 /// Which workspace the window is showing.
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -98,6 +99,19 @@ pub struct MlaGuiApp {
     show_open: bool,
     /// Keygen modal window visibility.
     show_keygen: bool,
+    /// Settings modal window visibility.
+    show_settings: bool,
+    /// Setting: show each entry's recorded SHA-256 in the Browse file view.
+    /// Off by default because switching it on makes every archive listing read
+    /// one end-of-entry block per entry, roughly doubling how long an open
+    /// takes. When it is off, `list_entries` is asked for `HashRead::Skip` and
+    /// the work is never done — not merely hidden.
+    show_hash: bool,
+    /// True while a List job started solely to pick up recorded hashes (the
+    /// user just ticked `show_hash`) is in flight. It re-lists the same
+    /// archive with the same keys, so the arriving result must not reset the
+    /// user's selection or current folder the way a fresh open does.
+    hash_refresh: bool,
 
     // Browse (open / inspect / extract) state.
     archive_path: Option<PathBuf>,
@@ -195,6 +209,16 @@ impl MlaGuiApp {
             .expect("failed to spawn worker thread");
     }
 
+    /// What a listing should do about recorded SHA-256 hashes: read them only
+    /// when the Browse view is actually going to show them.
+    fn hash_read(&self) -> ops::HashRead {
+        if self.show_hash {
+            ops::HashRead::Recorded
+        } else {
+            ops::HashRead::Skip
+        }
+    }
+
     fn poll_job(&mut self) {
         let Some(rx) = &self.rx else { return };
         let Ok(result) = rx.try_recv() else { return };
@@ -218,9 +242,17 @@ impl MlaGuiApp {
                     verification_text(verification)
                 );
                 self.verification = Some(verification);
-                self.selected.clear();
+                // A refresh triggered by the SHA-256 setting re-lists the same
+                // archive with the same keys; only the hashes differ, so the
+                // user's selection and current folder stay valid. A real open
+                // or key change starts from the root with nothing selected.
+                if self.hash_refresh {
+                    self.hash_refresh = false;
+                } else {
+                    self.selected.clear();
+                    self.current_path.clear();
+                }
                 self.tree = Some(build_tree(&names));
-                self.current_path.clear();
                 self.entries = names;
                 if self.pending_open {
                     self.opened = true;
@@ -274,6 +306,7 @@ impl MlaGuiApp {
                 // showing the previous result.
                 self.verification = None;
                 self.pending_open = false;
+                self.hash_refresh = false;
                 self.status = format!("Error: {e}");
             }
             JobResult::Keygen(Err(e))
@@ -423,9 +456,11 @@ impl MlaGuiApp {
                     let archive = self.archive_path.clone().unwrap();
                     let dec = self.decryption_keys.clone();
                     let ver = self.verification_keys.clone();
+                    let hashes = self.hash_read();
                     self.spawn_job(ctx, move || {
                         JobResult::List(
-                            ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
+                            ops::list_entries(&archive, &dec, &ver, hashes)
+                                .map_err(|e| e.to_string()),
                         )
                     });
                 }
@@ -452,6 +487,7 @@ impl eframe::App for MlaGuiApp {
         self.keygen_window(&ctx);
         self.open_dialog(&ctx);
         self.repair_dialog(&ctx);
+        self.settings_window(&ctx);
     }
 }
 
@@ -481,6 +517,11 @@ impl MlaGuiApp {
                         .clicked()
                     {
                         self.show_keygen = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(format!("{ICON_GEAR} Settings\u{2026}")).clicked() {
+                        self.show_settings = true;
                         ui.close();
                     }
                 });
@@ -558,9 +599,11 @@ impl MlaGuiApp {
                     let archive = self.archive_path.clone().unwrap();
                     let dec = self.decryption_keys.clone();
                     let ver = self.verification_keys.clone();
+                    let hashes = self.hash_read();
                     self.spawn_job(ctx, move || {
                         JobResult::List(
-                            ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
+                            ops::list_entries(&archive, &dec, &ver, hashes)
+                                .map_err(|e| e.to_string()),
                         )
                     });
                 }
@@ -623,9 +666,11 @@ impl MlaGuiApp {
                         let archive = self.archive_path.clone().unwrap();
                         let dec = self.decryption_keys.clone();
                         let ver = self.verification_keys.clone();
+                        let hashes = self.hash_read();
                         self.spawn_job(ctx, move || {
                             JobResult::List(
-                                ops::list_entries(&archive, &dec, &ver).map_err(|e| e.to_string()),
+                                ops::list_entries(&archive, &dec, &ver, hashes)
+                                    .map_err(|e| e.to_string()),
                             )
                         });
                         self.pending_open = true;
@@ -925,6 +970,59 @@ impl MlaGuiApp {
             });
         self.show_keygen = open;
     }
+
+    /// Modal shown by File \u{25B8} Settings\u{2026}. One option so far: show
+    /// each entry's recorded SHA-256 in the Browse file view. Ticking it while
+    /// an archive is open re-lists that archive once, because the entries were
+    /// listed without their hashes.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let busy = self.busy;
+        let can_refresh = self.opened && self.archive_path.is_some() && !busy;
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let checkbox = egui::Checkbox::new(
+                    &mut self.show_hash,
+                    "Show each entry's SHA-256 when browsing",
+                );
+                if ui.add_enabled(!busy, checkbox).changed() && self.show_hash && can_refresh {
+                    refresh = true;
+                }
+                ui.small(
+                    "Off by default: reading the hashes makes opening an archive \
+                     take about twice as long, because every entry's recorded \
+                     hash is read from the archive. Turning this on re-reads the \
+                     open archive.",
+                );
+                if busy {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Working\u{2026}");
+                    });
+                }
+            });
+        self.show_settings = open;
+        if refresh {
+            let archive = self.archive_path.clone().unwrap();
+            let dec = self.decryption_keys.clone();
+            let ver = self.verification_keys.clone();
+            let hashes = self.hash_read();
+            self.spawn_job(ctx, move || {
+                JobResult::List(
+                    ops::list_entries(&archive, &dec, &ver, hashes).map_err(|e| e.to_string()),
+                )
+            });
+            self.hash_refresh = true;
+        }
+    }
 }
 
 // Central bodies.
@@ -1019,7 +1117,11 @@ impl MlaGuiApp {
                 tree,
                 &mut self.current_path,
                 &mut self.selected,
-                HashColumn::Show,
+                if self.show_hash {
+                    HashColumn::Show
+                } else {
+                    HashColumn::Hide
+                },
             );
         }
     }
@@ -1820,5 +1922,52 @@ mod tests {
         assert_eq!(hex, hex.to_lowercase());
         // An entry with no recorded hash shows an em dash, not an empty cell.
         assert_eq!(format_hash(None), "\u{2014}");
+    }
+
+    #[test]
+    fn hash_read_follows_the_setting() {
+        // The whole point of the setting: with the column hidden, the listing
+        // must not pay for the per-entry hash read.
+        let mut app = MlaGuiApp::default();
+        assert!(!app.show_hash, "the SHA-256 column is off by default");
+        assert_eq!(app.hash_read(), ops::HashRead::Skip);
+        app.show_hash = true;
+        assert_eq!(app.hash_read(), ops::HashRead::Recorded);
+    }
+
+    #[test]
+    fn hash_refresh_list_keeps_the_users_place() {
+        let entries = vec![meta("d/a.txt", "d%2fa.txt", 1)];
+
+        // A listing caused by ticking the SHA-256 setting re-reads the same
+        // archive, so the current folder and selection stay put.
+        let mut app = MlaGuiApp::default();
+        app.hash_refresh = true;
+        app.current_path = vec!["d".to_owned()];
+        app.selected = HashSet::from(["d%2fa.txt".to_owned()]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::List(Ok((
+            entries.clone(),
+            Verification::NotRequested,
+        ))))
+        .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert_eq!(app.current_path, vec!["d".to_owned()]);
+        assert_eq!(app.selected.len(), 1);
+        assert!(!app.hash_refresh, "the flag is one-shot");
+
+        // Any other listing (open, key change) still starts from the root with
+        // nothing selected.
+        let mut app = MlaGuiApp::default();
+        app.current_path = vec!["d".to_owned()];
+        app.selected = HashSet::from(["d%2fa.txt".to_owned()]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobResult::List(Ok((entries, Verification::NotRequested))))
+            .unwrap();
+        app.rx = Some(rx);
+        app.poll_job();
+        assert!(app.current_path.is_empty());
+        assert!(app.selected.is_empty());
     }
 }
