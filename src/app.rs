@@ -1019,6 +1019,7 @@ impl MlaGuiApp {
                 tree,
                 &mut self.current_path,
                 &mut self.selected,
+                HashColumn::Show,
             );
         }
     }
@@ -1159,6 +1160,7 @@ impl MlaGuiApp {
                 tree,
                 &mut self.create_current_path,
                 &mut self.create_selected,
+                HashColumn::Hide,
             );
         }
     }
@@ -1308,14 +1310,24 @@ fn set_selected(selected: &mut HashSet<String>, ids: &[String], on: bool) {
     }
 }
 
+/// Whether a file view shows the trailing SHA-256 column. The Browse view lists
+/// archive entries, which carry a recorded hash; Create-staged files never do,
+/// so their view hides the column instead of showing a column of dashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashColumn {
+    Show,
+    Hide,
+}
+
 /// Render the breadcrumb, an up row, and the current folder's contents as a
-/// three-column table (Name / Size / Type) that spans the full width of the
-/// panel: `Name` and `Size` have user-draggable separators and the trailing
-/// `Type` column absorbs whatever width is left, so the header, stripes and
-/// rows always reach the right edge. Each row has a checkbox that selects the
-/// entry (a folder's checkbox toggles its whole subtree); a folder's name is a
-/// button that descends into it on a double-click. Selection and navigation
-/// are separate controls, so opening a folder never changes the selection.
+/// table (Name / Size / Type, plus SHA-256 when `hash_column` is
+/// `HashColumn::Show`) that spans the full width of the panel: every column but
+/// the last has a user-draggable separator and the trailing column absorbs
+/// whatever width is left, so the header, stripes and rows always reach the
+/// right edge. Each row has a checkbox that selects the entry (a folder's
+/// checkbox toggles its whole subtree); a folder's name is a button that
+/// descends into it on a double-click. Selection and navigation are separate
+/// controls, so opening a folder never changes the selection.
 /// `id_salt` keys the per-view column widths egui remembers, so the Browse and
 /// Create views resize independently.
 /// Kept a free function so `tree` (read) and `current_path`/`selected` (write)
@@ -1326,6 +1338,7 @@ fn render_browse(
     tree: &FileTree,
     current_path: &mut Vec<String>,
     selected: &mut HashSet<String>,
+    hash_column: HashColumn,
 ) {
     ui.horizontal(|ui| {
         if ui.button(ICON_HOME).clicked() {
@@ -1358,7 +1371,8 @@ fn render_browse(
     let mut go_up = false;
     let mut navigate_into: Option<String> = None;
 
-    TableBuilder::new(ui)
+    let show_hash = hash_column == HashColumn::Show;
+    let mut table = TableBuilder::new(ui)
         .id_salt(id_salt)
         .striped(true)
         .resizable(true)
@@ -1367,12 +1381,21 @@ fn render_browse(
         .auto_shrink([false, false])
         .min_scrolled_height(0.0)
         .max_scroll_height(table_height)
-        .column(Column::initial(320.0).at_least(160.0).clip(true))
-        .column(Column::initial(110.0).at_least(70.0).clip(true))
-        // Last + `remainder` is what makes the table span the whole width: it
-        // is re-fitted to the leftover width every frame, so the row keeps
-        // reaching the right edge after a window resize or a column drag.
-        .column(Column::remainder().at_least(90.0).clip(true))
+        .column(Column::initial(240.0).at_least(160.0).clip(true))
+        .column(Column::initial(90.0).at_least(70.0).clip(true));
+    // The LAST column must be `remainder`: it is re-fitted to the leftover
+    // width every frame, which is what keeps rows reaching the right edge
+    // after a window resize or a column drag. So `Type` is fixed-width only
+    // when the SHA-256 column follows it. The initial widths above leave room
+    // for a full 64-char hash at the default 960px window size.
+    table = if show_hash {
+        table
+            .column(Column::initial(100.0).at_least(80.0).clip(true))
+            .column(Column::remainder().at_least(120.0).clip(true))
+    } else {
+        table.column(Column::remainder().at_least(90.0).clip(true))
+    };
+    table
         .header(row_height, |mut header| {
             header.col(|ui| {
                 ui.strong("Name");
@@ -1383,6 +1406,11 @@ fn render_browse(
             header.col(|ui| {
                 ui.strong("Type");
             });
+            if show_hash {
+                header.col(|ui| {
+                    ui.strong("SHA-256");
+                });
+            }
         })
         .body(|mut body| {
             if !at_root {
@@ -1397,6 +1425,9 @@ fn render_browse(
                     });
                     row.col(|_| {});
                     row.col(|_| {});
+                    if show_hash {
+                        row.col(|_| {});
+                    }
                 });
             }
 
@@ -1439,6 +1470,9 @@ fn render_browse(
                     row.col(|ui| {
                         ui.label("Folder");
                     });
+                    if show_hash {
+                        row.col(|_| {});
+                    }
                 });
             }
             // Then files: a checkbox selects the single entry.
@@ -1455,11 +1489,7 @@ fn render_browse(
                         if ui.checkbox(&mut checked, "").changed() {
                             set_selected(selected, std::slice::from_ref(id), checked);
                         }
-                        let resp = ui.label(format!("{ICON_FILE} {name}"));
-                        if let Some(h) = hash {
-                            let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
-                            resp.on_hover_text(format!("SHA-256: {hex}"));
-                        }
+                        ui.label(format!("{ICON_FILE} {name}"));
                     });
                     row.col(|ui| {
                         ui.label(format_size(*size));
@@ -1467,6 +1497,14 @@ fn render_browse(
                     row.col(|ui| {
                         ui.label(format_type(name));
                     });
+                    if show_hash {
+                        row.col(|ui| {
+                            // Monospace so hashes line up column-wise and are
+                            // easy to compare across rows; selectable (egui's
+                            // default) so it can be copied with Ctrl+C.
+                            ui.monospace(format_hash(hash.as_ref()));
+                        });
+                    }
                 });
             }
         });
@@ -1517,6 +1555,15 @@ fn format_type(name: &str) -> String {
     match name.rsplit_once('.') {
         Some((_, ext)) if !ext.is_empty() => format!("{} file", ext.to_uppercase()),
         _ => "File".to_owned(),
+    }
+}
+
+/// The recorded SHA-256 as lowercase hex for the SHA-256 column, or an em dash
+/// when the archive recorded none for this entry.
+fn format_hash(hash: Option<&[u8; 32]>) -> String {
+    match hash {
+        Some(h) => h.iter().map(|b| format!("{b:02x}")).collect(),
+        None => "\u{2014}".to_owned(),
     }
 }
 
@@ -1758,5 +1805,20 @@ mod tests {
         let tree = app.create_tree.as_ref().expect("tree rebuilt");
         assert!(tree.children.contains_key("b.txt"));
         assert_eq!(tree.children.len(), 1);
+    }
+
+    #[test]
+    fn format_hash_renders_lowercase_hex() {
+        // Every byte is two lowercase hex digits, zero-padded, in order.
+        let mut h = [0u8; 32];
+        h[0] = 0x0f;
+        h[31] = 0xff;
+        let hex = format_hash(Some(&h));
+        assert_eq!(hex.len(), 64);
+        assert!(hex.starts_with("0f00"));
+        assert!(hex.ends_with("00ff"));
+        assert_eq!(hex, hex.to_lowercase());
+        // An entry with no recorded hash shows an em dash, not an empty cell.
+        assert_eq!(format_hash(None), "\u{2014}");
     }
 }

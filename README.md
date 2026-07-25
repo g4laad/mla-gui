@@ -8,7 +8,8 @@ no web view, no bundled runtime.
 ## Features
 
 - **Open & browse** an archive in a file-manager view: a breadcrumb tree of its
-  entries (`Name` / `Size` / `Type`), navigable by double-clicking folders.
+  entries (`Name` / `Size` / `Type` / `SHA-256`, the archive's recorded per-entry
+  hash), navigable by double-clicking folders.
 - **Inspect** an archive's encryption and signature flags without any key, and
   see signature-verification results once verification keys are supplied.
 - **Extract** selected entries — or all — to a directory, with path-traversal
